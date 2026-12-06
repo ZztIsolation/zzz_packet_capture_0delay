@@ -73,4 +73,6 @@ This produces `zzzgui` (the window) and `zzzcli` (the console tool: `capture` / 
 The field numbers live in `assets/datamine.json` and are compiled into the binary, so a game update is a data change plus a rebuild; `zzzcli probe` is the tool that re-derives them from a capture.
 
 # Credits
-Massive thanks to the Reversed Rooms Discord for helping [AleXu224](https://github.com/AleXu224) with the reverse engineering. 
+- Special thanks to [pingwinekZ/zzz_packet_capture_0delay](https://github.com/pingwinekZ/zzz_packet_capture_0delay) for the Rust rewrite, continuous live capture, WebSocket export, and 3.4 support that this fork is directly based on.
+- Massive thanks to [AleXu224/zzz_packet_capture](https://github.com/AleXu224/zzz_packet_capture) and the Reversed Rooms Discord for the original packet capture implementation and reverse engineering work.
+- Original MIT license and copyright notices are preserved in [LICENSE](LICENSE).
