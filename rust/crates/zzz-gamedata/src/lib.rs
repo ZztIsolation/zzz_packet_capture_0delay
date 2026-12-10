@@ -17,8 +17,9 @@ pub mod datamine;
 pub mod nanoka;
 
 use std::fmt;
+use std::path::Path;
 
-pub use datamine::Datamine;
+pub use datamine::{Datamine, DatamineFileError};
 pub use nanoka::NanokaData;
 pub use zzz_wire::{ProtoEntry, Protonap};
 
@@ -34,12 +35,14 @@ pub enum DataError {
         file: &'static str,
         source: serde_json::Error,
     },
+    ExternalDatamine(DatamineFileError),
 }
 
 impl fmt::Display for DataError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Json { file, source } => write!(f, "embedded {file}: {source}"),
+            Self::ExternalDatamine(source) => write!(f, "{source}"),
         }
     }
 }
@@ -63,10 +66,19 @@ impl GameData {
     /// install — but it is reported here instead of panicking wherever the data
     /// is first used.
     pub fn load() -> Result<Self, DataError> {
-        let datamine = Datamine::parse(DATAMINE_JSON).map_err(|source| DataError::Json {
-            file: "datamine.json",
-            source,
-        })?;
+        Self::load_with_datamine(None)
+    }
+
+    /// Loads embedded `nap.json` and `nanokaData.json`, while optionally
+    /// overriding `datamine.json` from an external file on disk.
+    pub fn load_with_datamine(datamine_override: Option<&Path>) -> Result<Self, DataError> {
+        let datamine = match datamine_override {
+            Some(path) => Datamine::from_file(path).map_err(DataError::ExternalDatamine)?,
+            None => Datamine::parse(DATAMINE_JSON).map_err(|source| DataError::Json {
+                file: "datamine.json",
+                source,
+            })?,
+        };
         let entries: Vec<ProtoEntry> =
             serde_json::from_str(NAP_JSON).map_err(|source| DataError::Json {
                 file: "nap.json",

@@ -552,12 +552,13 @@ pub(crate) fn run(
     region: Option<&str>,
     seed: Option<&str>,
     baseline: Option<&Path>,
+    datamine: Option<&Path>,
 ) -> Result<(), String> {
     let dump = Dump::load(input).map_err(|error| error.to_string())?;
     if dump.is_empty() {
         return Err(format!("{}: the dump has no packets", input.display()));
     }
-    let data = GameData::load().map_err(|error| error.to_string())?;
+    let data = GameData::load_with_datamine(datamine).map_err(|error| error.to_string())?;
     let (label, seed_value) = choose(&dump, &data, region, seed)?;
     println!("# {} packets, {label} ({seed_value:016X})", dump.len());
 

@@ -15,9 +15,10 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// The files this build carries, and the bytes to write. Empty on anything but
-/// Windows: Linux links libpcap, and the archive that ships it stays an archive.
-#[cfg(windows)]
+/// The files this build carries, and the bytes to write. Only populated when
+/// the optional `windivert` feature is enabled on Windows; the default `pktmon`
+/// backend and Linux builds embed nothing.
+#[cfg(all(windows, feature = "windivert"))]
 const EMBEDDED: &[(&str, &[u8])] = &[
     (
         "WinDivert.dll",
@@ -29,7 +30,7 @@ const EMBEDDED: &[(&str, &[u8])] = &[
     ),
 ];
 
-#[cfg(not(windows))]
+#[cfg(not(all(windows, feature = "windivert")))]
 const EMBEDDED: &[(&str, &[u8])] = &[];
 
 /// Writes the embedded files that are missing from `dir`, and returns their

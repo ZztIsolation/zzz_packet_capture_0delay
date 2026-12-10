@@ -7,6 +7,8 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+serde.workspace = true
+serde_json.workspace = true
 # `to_zod_key` lives in zzz-crypto because the C++ keeps it in `util/strings.hpp`
 # next to the base64 helpers the session handshake also uses.
 zzz-crypto = { path = "../zzz-crypto" }
@@ -16,5 +18,4 @@ zzz-scan = { path = "../zzz-scan" }
 [dev-dependencies]
 # The parity test rebuilds the golden files from a recorded capture, and writes
 # the neutral intermediate the C++ harness reads. Neither touches the exporter.
-serde_json.workspace = true
 zzz-capture = { path = "../zzz-capture" }

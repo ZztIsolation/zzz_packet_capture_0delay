@@ -16,9 +16,11 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=WINDIVERT_DIR");
 
-    // Only the Windows backend has an embedded driver; libpcap is a system
-    // library and the Linux build embeds nothing.
-    if std::env::var("CARGO_CFG_WINDOWS").is_err() {
+    // Only the optional Windows WinDivert backend embeds driver binaries; the
+    // default Windows PktMon backend and Linux libpcap backend embed nothing.
+    if std::env::var("CARGO_CFG_WINDOWS").is_err()
+        || std::env::var("CARGO_FEATURE_WINDIVERT").is_err()
+    {
         return;
     }
 

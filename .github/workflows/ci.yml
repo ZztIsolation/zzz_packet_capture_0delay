@@ -9,12 +9,6 @@ on:
     branches:
       - master
 
-env:
-  WINDIVERT_VERSION: 2.2.2
-  # Same pinned driver the release build fetches; the capture crate's build script
-  # expects it beside the sources.
-  WINDIVERT_SHA512: 92eb2ef98ced175d44de1cdb7c52f2ebc534b6a997926baeb83bfe94cba9287b438f796aff11f6163918bcdbc25bcd4e3383715f139f690d207ce219f846a345
-
 jobs:
   test-windows:
     runs-on: windows-latest
@@ -34,30 +28,12 @@ jobs:
         with:
           components: clippy, rustfmt
 
-      - name: Fetch WinDivert
-        run: |
-          $wd = "rust/.windivert"
-          $zip = "$wd/WinDivert-$env:WINDIVERT_VERSION-A.zip"
-          $dir = "$wd/WinDivert-$env:WINDIVERT_VERSION-A"
-          New-Item -ItemType Directory $wd -Force | Out-Null
-          Invoke-WebRequest `
-            -Uri "https://github.com/basil00/WinDivert/releases/download/v$env:WINDIVERT_VERSION/WinDivert-$env:WINDIVERT_VERSION-A.zip" `
-            -OutFile $zip
-          $hash = (Get-FileHash $zip -Algorithm SHA512).Hash.ToLower()
-          if ($hash -ne $env:WINDIVERT_SHA512) { throw "WinDivert hash mismatch" }
-          Expand-Archive -Path $zip -DestinationPath $dir -Force
-          # Tolerate a top-level folder inside the archive.
-          $nested = Get-ChildItem $dir -Directory | Where-Object { Test-Path "$($_.FullName)/x64/WinDivert.dll" } | Select-Object -First 1
-          if ($nested -and $nested.FullName -ne $dir -and -not (Test-Path "$dir/x64/WinDivert.dll")) {
-            Get-ChildItem $nested.FullName | Move-Item -Destination $dir -Force
-            Remove-Item $nested.FullName -Recurse -Force
-          }
-
-      - name: Check and test
+      - name: Check and test (default native pktmon, zero WinDivert)
         run: |
           cargo fmt --check
-          cargo clippy --workspace --all-targets
+          cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace
+          cargo build --release -p zzz-cli --bin zzz-capture-engine
         working-directory: rust
 
   test-linux:

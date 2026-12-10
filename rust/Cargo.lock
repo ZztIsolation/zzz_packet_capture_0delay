@@ -3345,6 +3345,7 @@ dependencies = [
  "pcap",
  "serde",
  "serde_json",
+ "windows-sys 0.61.2",
  "zzz-wire",
 ]
 
@@ -3353,6 +3354,7 @@ name = "zzz-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "serde",
  "serde_json",
  "zzz-capture",
  "zzz-crypto",
@@ -3376,6 +3378,7 @@ dependencies = [
 name = "zzz-export"
 version = "0.1.0"
 dependencies = [
+ "serde",
  "serde_json",
  "zzz-capture",
  "zzz-crypto",
