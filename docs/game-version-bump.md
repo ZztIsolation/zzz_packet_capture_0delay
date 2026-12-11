@@ -216,3 +216,17 @@ Both 3.4 bugs (#4 and #5) shipped because the mapping was checked by reading
 values, not by a test. The census makes the check mechanical before the build is
 tagged; the golden session makes a regression fail `cargo test` instead of
 producing a plausible, wrong export.
+
+## Windows PktMon & Calculator Bridge Invariants
+
+When rebasing or updating `zzz-capture` / `zzz-capture-engine` for `zzz_calculator`:
+
+- **Win11 `PktMonApi.dll` RealTime API**:
+  - Must enumerate active NIC data sources via `PacketMonitorEnumDataSources` and attach them with `PacketMonitorAddSingleDataSourceToSession` before `PacketMonitorSetSessionActive(session, 1)`. Activating a live session with zero attached sources silently returns `S_OK` and produces 0 packets until timeout.
+  - Configure bidirectional UDP 20501 constraints (both `Port1` and `Port2` / equivalent filters), keep `BufferSizeMultiplier` within safe bounds (`<= 10`), ignore dropped packets (`DropReason != 0`), and decode `PKTMON_PAYLOAD_WIFI (2)` (802.11 + QoS + LLC/SNAP) frames in addition to Ethernet/IP.
+  - Do not block Win11 multisession RealTime startup with a legacy `PktmonGetStatus` pre-check; Win10 (without RealTime exports) continues falling back cleanly to `LegacyEtwSession`.
+- **Calculator Bridge Export (`zzz-capture-engine`)**:
+  - Emits `zzz-calculator-account-snapshot` v1 JSON (`skillLevelMode: "base"`, W-Engine refinement in `phase` 1..5, numeric game IDs for agents, W-Engines, drive discs, and stats) and reports structured NDJSON status phases (`preparing`, `waiting_login`, `capturing`, `succeeded`, error codes) to `ZZZ-Scanner-Helper`.
+  - Normal completion, cancellation, or error exit must tear down the PktMon session cleanly (`pktmon status` inactive, no lingering process).
+- **Windows Release Build**:
+  - Build release binaries with the MSVC target (`RUSTUP_TOOLCHAIN=stable-x86_64-pc-windows-msvc`) so `ring` links cleanly and the resulting `zzz-capture-engine.exe` runs on clean Windows 10/11 machines without Rust or VS Build Tools installed.
