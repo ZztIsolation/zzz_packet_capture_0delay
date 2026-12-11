@@ -5,8 +5,45 @@
 //! and snake_case, so each field names its key explicitly.
 
 use std::collections::BTreeMap;
+use std::fmt;
+use std::io;
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
+
+#[derive(Debug)]
+pub enum DatamineFileError {
+    Io {
+        path: PathBuf,
+        source: io::Error,
+    },
+    Json {
+        path: PathBuf,
+        source: serde_json::Error,
+    },
+    Invalid {
+        path: PathBuf,
+        reason: String,
+    },
+}
+
+impl fmt::Display for DatamineFileError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io { path, source } => {
+                write!(f, "failed to read datamine {}: {source}", path.display())
+            }
+            Self::Json { path, source } => {
+                write!(f, "failed to parse datamine {}: {source}", path.display())
+            }
+            Self::Invalid { path, reason } => {
+                write!(f, "invalid datamine {}: {reason}", path.display())
+            }
+        }
+    }
+}
+
+impl std::error::Error for DatamineFileError {}
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct AvatarSkillLevel {
@@ -157,6 +194,34 @@ impl Datamine {
         serde_json::from_str(json)
     }
 
+    /// Load an external `datamine.json` override from disk and validate that
+    /// its region seeds are usable.
+    pub fn from_file(path: &Path) -> Result<Self, DatamineFileError> {
+        let text = std::fs::read_to_string(path).map_err(|source| DatamineFileError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        let datamine = Self::parse(&text).map_err(|source| DatamineFileError::Json {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        if datamine.xor_seeds.is_empty() {
+            return Err(DatamineFileError::Invalid {
+                path: path.to_path_buf(),
+                reason: "xorSeeds must contain at least one region entry".to_string(),
+            });
+        }
+        for (region, raw_seed) in &datamine.xor_seeds {
+            if u64::from_str_radix(raw_seed.trim(), 16).is_err() {
+                return Err(DatamineFileError::Invalid {
+                    path: path.to_path_buf(),
+                    reason: format!("xorSeeds[{region:?}] is not a valid hex u64: {raw_seed:?}"),
+                });
+            }
+        }
+        Ok(datamine)
+    }
+
     /// The 16-hex-digit seed for a region, parsed the way the C++ does with
     /// `std::stoull(seed, nullptr, 16)`.
     pub fn seed_for_region(&self, region: &str) -> Option<u64> {
@@ -209,5 +274,45 @@ mod tests {
             datamine.seed_for_region("TW,HK,MO"),
             Some(0x883B_2720_4BF7_25D3)
         );
+    }
+
+    #[test]
+    fn from_file_loads_valid_override_and_rejects_invalid_files() {
+        let dir =
+            std::env::temp_dir().join(format!("zzz-gamedata-datamine-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let valid_path = dir.join("valid.json");
+        std::fs::write(
+            &valid_path,
+            include_str!("../../../../assets/datamine.json"),
+        )
+        .unwrap();
+        let loaded = Datamine::from_file(&valid_path).expect("valid datamine loads");
+        assert_eq!(loaded.cmd_player_sync_sc_notify, 3283);
+
+        let missing_path = dir.join("does-not-exist.json");
+        assert!(matches!(
+            Datamine::from_file(&missing_path),
+            Err(DatamineFileError::Io { .. })
+        ));
+
+        let bad_json = dir.join("bad.json");
+        std::fs::write(&bad_json, "{ not valid json").unwrap();
+        assert!(matches!(
+            Datamine::from_file(&bad_json),
+            Err(DatamineFileError::Json { .. })
+        ));
+
+        let bad_seed_text = include_str!("../../../../assets/datamine.json")
+            .replace("9543521FC9C8CAED", "NOT_HEX_SEED");
+        let bad_seed = dir.join("bad-seed.json");
+        std::fs::write(&bad_seed, bad_seed_text).unwrap();
+        assert!(matches!(
+            Datamine::from_file(&bad_seed),
+            Err(DatamineFileError::Invalid { .. })
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -10,8 +10,13 @@ rust-version.workspace = true
 name = "zzzcli"
 path = "src/main.rs"
 
+[[bin]]
+name = "zzz-capture-engine"
+path = "src/bin/zzz-capture-engine.rs"
+
 [dependencies]
 clap.workspace = true
+serde.workspace = true
 # `replay --expect` compares two ZOD exports by value, so the difference it
 # prints names the field that changed instead of the byte offset.
 serde_json.workspace = true

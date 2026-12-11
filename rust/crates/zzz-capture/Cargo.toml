@@ -1,17 +1,30 @@
 [package]
 name = "zzz-capture"
-description = "Live UDP capture: WinDivert on Windows, libpcap on Linux"
+description = "Live UDP capture: native PktMon (default) or WinDivert on Windows, libpcap on Linux"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+
+[features]
+default = ["pktmon"]
+pktmon = ["dep:windows-sys"]
+windivert = []
 
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
 zzz-wire = { path = "../zzz-wire" }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", optional = true, features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_Etw",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Time",
+] }
+
 # libpcap is the only system library in the tree. It is linked dynamically and
-# only on Linux; the Windows backend keeps using the WinDivert DLL.
+# only on Linux; the Windows default backend uses built-in Windows PktMon.
 [target.'cfg(target_os = "linux")'.dependencies]
 pcap = "2.5"

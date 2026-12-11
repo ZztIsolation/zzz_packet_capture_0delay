@@ -6,6 +6,9 @@
 //! Everything here is pure and unit tested against hand-built packets, because
 //! on a live capture we only get one shot at getting it right.
 
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
+
 /// A parsed UDP datagram.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UdpView<'a> {
@@ -15,6 +18,201 @@ pub struct UdpView<'a> {
 }
 
 const IPPROTO_UDP: u8 = 17;
+const IPV4_FLAG_MF: u16 = 0x2000;
+const IPV4_FRAG_OFFSET_MASK: u16 = 0x1FFF;
+const MAX_IPV4_REASSEMBLY_ENTRIES: usize = 64;
+const MAX_IPV4_REASSEMBLY_PAYLOAD: usize = 65_535;
+const IPV4_REASSEMBLY_TTL_SECS: i64 = 5;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct FragmentKey {
+    src: [u8; 4],
+    dst: [u8; 4],
+    identification: u16,
+    protocol: u8,
+}
+
+#[derive(Debug)]
+struct FragmentBuffer {
+    created_at_sec: i64,
+    first_header: Option<Vec<u8>>,
+    total_payload_len: Option<usize>,
+    /// Fragment payload slices keyed by byte offset.
+    fragments: BTreeMap<usize, Vec<u8>>,
+}
+
+/// Bounded pure-Rust IPv4 UDP fragment reassembler.
+///
+/// Non-fragmented IPv4/IPv6 packets return immediately via `Cow::Borrowed`
+/// with zero allocations. Fragmented IPv4 UDP packets (e.g., over PPPoE MTU
+/// 1492 or VPN tunnels) are reassembled when all fragments arrive within the
+/// TTL window.
+#[derive(Debug, Default)]
+pub struct Ipv4Reassembler {
+    entries: HashMap<FragmentKey, FragmentBuffer>,
+}
+
+impl Ipv4Reassembler {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Processes a single IPv4 or IPv6 packet.
+    ///
+    /// Returns:
+    /// - `Some(Cow::Borrowed(packet))` immediately for non-fragmented packets.
+    /// - `Some(Cow::Owned(assembled))` when a fragmented IPv4 UDP packet
+    ///   finishes reassembly.
+    /// - `None` when the packet is an incomplete IPv4 fragment (buffered) or
+    ///   a malformed/oversized fragment (dropped).
+    pub fn process_ip<'a>(&mut self, packet: &'a [u8], now_sec: i64) -> Option<Cow<'a, [u8]>> {
+        let first = *packet.first()?;
+        if (first >> 4) != 4 {
+            return Some(Cow::Borrowed(packet));
+        }
+        if packet.len() < 20 {
+            return Some(Cow::Borrowed(packet));
+        }
+        let flags_and_offset = u16::from_be_bytes([packet[6], packet[7]]);
+        let more_fragments = (flags_and_offset & IPV4_FLAG_MF) != 0;
+        let frag_offset = usize::from(flags_and_offset & IPV4_FRAG_OFFSET_MASK) * 8;
+        if !more_fragments && frag_offset == 0 {
+            return Some(Cow::Borrowed(packet));
+        }
+
+        // Only reassemble IPv4 UDP fragments; drop other fragmented protocols
+        // immediately so unrelated fragmented traffic cannot evict UDP entries.
+        if packet[9] != IPPROTO_UDP {
+            return None;
+        }
+        let header_len = usize::from(packet[0] & 0x0F) * 4;
+        if header_len < 20 || packet.len() < header_len {
+            return None;
+        }
+        let total_len = usize::from(u16::from_be_bytes([packet[2], packet[3]]));
+        let end = if total_len == 0 {
+            // TX offload can leave IPv4 total_len == 0; fall back to captured buffer length.
+            packet.len()
+        } else if total_len < header_len || total_len > packet.len() {
+            // Reject malformed total_len (< header_len) and truncated fragments
+            // (total_len > packet.len()) rather than reassembling garbage or short slices.
+            return None;
+        } else {
+            total_len
+        };
+        let payload = &packet[header_len..end];
+        if payload.is_empty() {
+            return None;
+        }
+        // RFC 791: every non-final IPv4 fragment payload length must be a multiple of 8 bytes.
+        if more_fragments && payload.len() % 8 != 0 {
+            return None;
+        }
+        let frag_end = frag_offset.checked_add(payload.len())?;
+        if frag_end > MAX_IPV4_REASSEMBLY_PAYLOAD {
+            return None;
+        }
+
+        self.evict_expired(now_sec);
+
+        let key = FragmentKey {
+            src: [packet[12], packet[13], packet[14], packet[15]],
+            dst: [packet[16], packet[17], packet[18], packet[19]],
+            identification: u16::from_be_bytes([packet[4], packet[5]]),
+            protocol: packet[9],
+        };
+
+        if !self.entries.contains_key(&key) && self.entries.len() >= MAX_IPV4_REASSEMBLY_ENTRIES {
+            // Evict the oldest entry to keep memory strictly bounded.
+            if let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, buf)| buf.created_at_sec)
+                .map(|(k, _)| *k)
+            {
+                self.entries.remove(&oldest_key);
+            }
+        }
+
+        let entry = self.entries.entry(key).or_insert_with(|| FragmentBuffer {
+            created_at_sec: now_sec,
+            first_header: None,
+            total_payload_len: None,
+            fragments: BTreeMap::new(),
+        });
+
+        if frag_offset == 0 && entry.first_header.is_none() {
+            entry.first_header = Some(packet[..header_len].to_vec());
+        }
+        if !more_fragments {
+            if let Some(existing_total) = entry.total_payload_len {
+                if existing_total != frag_end {
+                    return None;
+                }
+            } else {
+                entry.total_payload_len = Some(frag_end);
+            }
+        }
+        entry
+            .fragments
+            .entry(frag_offset)
+            .or_insert_with(|| payload.to_vec());
+
+        let assembled = try_assemble(entry);
+        if let Some(complete_packet) = assembled {
+            self.entries.remove(&key);
+            return Some(Cow::Owned(complete_packet));
+        }
+
+        None
+    }
+
+    fn evict_expired(&mut self, now_sec: i64) {
+        self.entries.retain(|_, buf| {
+            now_sec.saturating_sub(buf.created_at_sec) <= IPV4_REASSEMBLY_TTL_SECS
+        });
+    }
+}
+
+fn try_assemble(entry: &FragmentBuffer) -> Option<Vec<u8>> {
+    let header = entry.first_header.as_ref()?;
+    let total_payload_len = entry.total_payload_len?;
+    if total_payload_len == 0 || header.len() + total_payload_len > MAX_IPV4_REASSEMBLY_PAYLOAD {
+        return None;
+    }
+
+    let mut assembled_payload = vec![0u8; total_payload_len];
+    let mut covered_end = 0usize;
+    for (&offset, data) in &entry.fragments {
+        if offset > covered_end {
+            // Still missing a hole before `offset`.
+            return None;
+        }
+        let end = offset.saturating_add(data.len()).min(total_payload_len);
+        if end > covered_end {
+            let start_in_data = covered_end - offset;
+            assembled_payload[covered_end..end].copy_from_slice(&data[start_in_data..end - offset]);
+            covered_end = end;
+        }
+        if covered_end >= total_payload_len {
+            break;
+        }
+    }
+
+    if covered_end < total_payload_len {
+        return None;
+    }
+
+    let mut packet = Vec::with_capacity(header.len() + total_payload_len);
+    packet.extend_from_slice(header);
+    // Update IPv4 total length and clear MF + fragment offset flags.
+    let total_ip_len = (header.len() + total_payload_len) as u16;
+    packet[2..4].copy_from_slice(&total_ip_len.to_be_bytes());
+    packet[6] = 0;
+    packet[7] = 0;
+    packet.extend_from_slice(&assembled_payload);
+    Some(packet)
+}
 
 /// Parse an IPv4 or IPv6 packet and return its UDP header, if it has one.
 ///
@@ -224,5 +422,117 @@ mod tests {
         packet[3] = 0;
         let view = parse_udp(&packet).expect("parses");
         assert_eq!(view.payload, b"no length");
+    }
+
+    fn make_ipv4_fragment(
+        ip_id: u16,
+        frag_offset_bytes: usize,
+        more_fragments: bool,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let total = 20 + payload.len();
+        let mut pkt = vec![0u8; 20];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+        pkt[4..6].copy_from_slice(&ip_id.to_be_bytes());
+        let mut flags_offset = ((frag_offset_bytes / 8) as u16) & IPV4_FRAG_OFFSET_MASK;
+        if more_fragments {
+            flags_offset |= IPV4_FLAG_MF;
+        }
+        pkt[6..8].copy_from_slice(&flags_offset.to_be_bytes());
+        pkt[9] = IPPROTO_UDP;
+        pkt[12..16].copy_from_slice(&[10, 0, 0, 1]);
+        pkt[16..20].copy_from_slice(&[10, 0, 0, 2]);
+        pkt.extend_from_slice(payload);
+        pkt
+    }
+
+    #[test]
+    fn ipv4_reassembler_fast_paths_unfragmented_and_reassembles_out_of_order_udp() {
+        let mut reassembler = Ipv4Reassembler::new();
+
+        // Fast-path unfragmented packet returns Borrowed without allocation.
+        let plain = ipv4_udp(20501, 51234, b"plain-kcp", 0);
+        let fast = reassembler.process_ip(&plain, 100).expect("unfragmented");
+        assert!(matches!(fast, Cow::Borrowed(_)));
+        assert_eq!(parse_udp(&fast).unwrap().payload, b"plain-kcp");
+
+        // Build a 24-byte UDP datagram split into 2 IPv4 fragments (16 + 8 bytes).
+        let payload = b"0123456789abcdef";
+        let mut udp_bytes = Vec::new();
+        udp_bytes.extend_from_slice(&20501u16.to_be_bytes());
+        udp_bytes.extend_from_slice(&51234u16.to_be_bytes());
+        udp_bytes.extend_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
+        udp_bytes.extend_from_slice(&[0, 0]);
+        udp_bytes.extend_from_slice(payload);
+
+        let frag1 = make_ipv4_fragment(0x4242, 0, true, &udp_bytes[..16]);
+        let frag2 = make_ipv4_fragment(0x4242, 16, false, &udp_bytes[16..]);
+
+        // Deliver out of order: frag2 first, duplicate frag2, then frag1.
+        assert!(reassembler.process_ip(&frag2, 100).is_none());
+        assert!(reassembler.process_ip(&frag2, 101).is_none());
+        let complete = reassembler.process_ip(&frag1, 101).expect("assembled");
+        assert!(matches!(complete, Cow::Owned(_)));
+        let view = parse_udp(&complete).expect("valid assembled UDP");
+        assert_eq!(view.source_port, 20501);
+        assert_eq!(view.destination_port, 51234);
+        assert_eq!(view.payload, payload);
+    }
+
+    #[test]
+    fn ipv4_reassembler_evicts_expired_incomplete_fragments() {
+        let mut reassembler = Ipv4Reassembler::new();
+        let frag1 = make_ipv4_fragment(0x9999, 0, true, &[0u8; 16]);
+        assert!(reassembler.process_ip(&frag1, 10).is_none());
+        assert_eq!(reassembler.entries.len(), 1);
+
+        // After TTL expires, an unrelated second fragment evicts the stale one.
+        let frag_other = make_ipv4_fragment(0x8888, 0, true, &[1u8; 16]);
+        assert!(reassembler
+            .process_ip(&frag_other, 10 + IPV4_REASSEMBLY_TTL_SECS + 1)
+            .is_none());
+        assert_eq!(reassembler.entries.len(), 1);
+    }
+
+    #[test]
+    fn ipv4_reassembler_rejects_truncated_malformed_unaligned_and_conflicting_fragments() {
+        let mut reassembler = Ipv4Reassembler::new();
+
+        // Truncated fragment (declared total_len > actual buffer length) is dropped.
+        let mut truncated = make_ipv4_fragment(0x1111, 0, true, &[0u8; 16]);
+        truncated.pop();
+        assert!(reassembler.process_ip(&truncated, 10).is_none());
+        assert!(reassembler.entries.is_empty());
+
+        // Malformed total_len (0 < total_len < header_len) is dropped.
+        let mut malformed = make_ipv4_fragment(0x1112, 0, true, &[0u8; 16]);
+        malformed[2..4].copy_from_slice(&12u16.to_be_bytes());
+        assert!(reassembler.process_ip(&malformed, 10).is_none());
+        assert!(reassembler.entries.is_empty());
+
+        // Non-final fragment whose payload length is not a multiple of 8 is dropped.
+        let unaligned = make_ipv4_fragment(0x1113, 0, true, &[0u8; 10]);
+        assert!(reassembler.process_ip(&unaligned, 10).is_none());
+        assert!(reassembler.entries.is_empty());
+
+        // Conflicting duplicate final fragment with different length does not corrupt total_payload_len.
+        let payload = b"0123456789abcdef";
+        let mut udp_bytes = Vec::new();
+        udp_bytes.extend_from_slice(&20501u16.to_be_bytes());
+        udp_bytes.extend_from_slice(&51234u16.to_be_bytes());
+        udp_bytes.extend_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
+        udp_bytes.extend_from_slice(&[0, 0]);
+        udp_bytes.extend_from_slice(payload);
+
+        let frag1 = make_ipv4_fragment(0x2222, 0, true, &udp_bytes[..16]);
+        let frag2 = make_ipv4_fragment(0x2222, 16, false, &udp_bytes[16..]);
+        let frag2_conflict = make_ipv4_fragment(0x2222, 16, false, &[0xAA; 4]);
+        assert!(reassembler.process_ip(&frag2, 10).is_none());
+        assert!(reassembler.process_ip(&frag2_conflict, 10).is_none());
+        let complete = reassembler
+            .process_ip(&frag1, 10)
+            .expect("original frag2 intact");
+        assert_eq!(parse_udp(&complete).unwrap().payload, payload);
     }
 }

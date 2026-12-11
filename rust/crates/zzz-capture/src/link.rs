@@ -29,22 +29,28 @@ const ETHERTYPE_VLAN: u16 = 0x8100;
 const ETHERTYPE_QINQ: u16 = 0x88A8;
 const ETHERTYPE_VLAN_9100: u16 = 0x9100;
 
+/// Strip the link-layer header for the given `LINKTYPE_*` and return the inner
+/// IPv4/IPv6 packet slice.
+pub fn strip_link_layer(linktype: i32, frame: &[u8]) -> Option<&[u8]> {
+    match linktype {
+        LINKTYPE_ETHERNET => strip_ethernet(frame),
+        LINKTYPE_LINUX_SLL => strip_sll(frame),
+        LINKTYPE_LINUX_SLL2 => strip_sll2(frame),
+        LINKTYPE_NULL => strip_null(frame, false),
+        LINKTYPE_LOOP => strip_null(frame, true),
+        // Raw IP starts at the IP header, as WinDivert's packets do.
+        LINKTYPE_RAW | LINKTYPE_RAW_BSD | LINKTYPE_IPV4 | LINKTYPE_IPV6 => Some(frame),
+        _ => None,
+    }
+}
+
 /// Parse a libpcap frame for the given link type and return its UDP view.
 ///
 /// Returns `None` for a link type this module does not know, for a frame that
 /// is too short to contain its link-layer header, and for anything
 /// [`parse_udp`] rejects.
 pub fn parse_frame(linktype: i32, frame: &[u8]) -> Option<UdpView<'_>> {
-    let ip = match linktype {
-        LINKTYPE_ETHERNET => strip_ethernet(frame)?,
-        LINKTYPE_LINUX_SLL => strip_sll(frame)?,
-        LINKTYPE_LINUX_SLL2 => strip_sll2(frame)?,
-        LINKTYPE_NULL => strip_null(frame, false)?,
-        LINKTYPE_LOOP => strip_null(frame, true)?,
-        // Raw IP starts at the IP header, as WinDivert's packets do.
-        LINKTYPE_RAW | LINKTYPE_RAW_BSD | LINKTYPE_IPV4 | LINKTYPE_IPV6 => frame,
-        _ => return None,
-    };
+    let ip = strip_link_layer(linktype, frame)?;
     parse_udp(ip)
 }
 

@@ -18,6 +18,10 @@ impl Capture {
         Err(CaptureError::Unsupported(std::env::consts::OS))
     }
 
+    pub fn open_ports(_ports: &[u16]) -> Result<Self, CaptureError> {
+        Err(CaptureError::Unsupported(std::env::consts::OS))
+    }
+
     pub fn open_filtered(_filter: &str, _port: u16) -> Result<Self, CaptureError> {
         Err(CaptureError::Unsupported(std::env::consts::OS))
     }
@@ -42,5 +46,13 @@ impl Capture {
 
     pub fn direction_conflicts(&self) -> u64 {
         0
+    }
+
+    pub fn missed_packets(&self) -> u64 {
+        0
+    }
+
+    pub fn diagnostics_summary(&self) -> Option<String> {
+        None
     }
 }

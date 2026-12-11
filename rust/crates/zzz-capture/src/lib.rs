@@ -20,10 +20,16 @@ pub mod dump;
 pub mod link;
 pub mod packet;
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "pktmon"))]
+pub mod pktmon;
+
+#[cfg(all(windows, feature = "windivert"))]
 pub mod windivert;
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "pktmon"))]
+pub use pktmon::Capture;
+
+#[cfg(all(windows, feature = "windivert", not(feature = "pktmon")))]
 pub use windivert::Capture;
 
 #[cfg(target_os = "linux")]
@@ -32,17 +38,46 @@ pub mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::Capture;
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(any(
+    not(any(windows, target_os = "linux")),
+    all(windows, not(feature = "pktmon"), not(feature = "windivert"))
+))]
 pub mod unsupported;
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(any(
+    not(any(windows, target_os = "linux")),
+    all(windows, not(feature = "pktmon"), not(feature = "windivert"))
+))]
 pub use unsupported::Capture;
+
+/// The name of the active live capture backend compiled into this binary.
+pub fn backend_name() -> &'static str {
+    #[cfg(all(windows, feature = "pktmon"))]
+    {
+        "pktmon"
+    }
+    #[cfg(all(windows, feature = "windivert", not(feature = "pktmon")))]
+    {
+        "windivert"
+    }
+    #[cfg(target_os = "linux")]
+    {
+        "libpcap"
+    }
+    #[cfg(any(
+        not(any(windows, target_os = "linux")),
+        all(windows, not(feature = "pktmon"), not(feature = "windivert"))
+    ))]
+    {
+        "unsupported"
+    }
+}
 
 use std::fmt;
 
 pub use dump::{Dump, DumpPacket};
-pub use link::parse_frame;
-pub use packet::{parse_udp, UdpView};
+pub use link::{parse_frame, strip_link_layer};
+pub use packet::{parse_udp, Ipv4Reassembler, UdpView};
 pub use zzz_wire::kcp::Direction;
 
 /// The port Zenless Zone Zero's KCP session uses.
@@ -75,15 +110,22 @@ pub enum CaptureError {
     RecvFailed(u32),
     /// The packet was larger than the buffer we offered.
     BufferTooSmall,
+    /// Another Packet Monitor (`pktmon`) session is already active; refusing
+    /// to preempt or disrupt it.
+    SessionBusy(String),
+    /// Native Windows PktMon API or ETW returned an error.
+    PktMonFailed {
+        operation: &'static str,
+        code: u32,
+    },
     /// libpcap could not be used or the device could not be opened.
     #[cfg(target_os = "linux")]
     DeviceUnavailable {
         device: String,
         message: String,
     },
-    /// libpcap refused raw-socket access; the process needs root or
-    /// `CAP_NET_RAW`.
-    #[cfg(target_os = "linux")]
+    /// Live capture refused due to insufficient privileges (Windows
+    /// Administrator rights for PktMon/WinDivert, or root/`CAP_NET_RAW` on Linux).
     PermissionDenied {
         device: String,
     },
@@ -111,10 +153,17 @@ impl CaptureError {
                 Some("the WinDivert driver could not be loaded; check WinDivert64.sys sits next to the executable and that driver signature enforcement has not been changed")
             }
             Self::DllMissing => Some(
-                "WinDivert.dll has to sit next to the executable, and this build carries it: \
-                 the app writes it there when a capture starts, so the folder could not be \
-                 written — run elevated (capture needs it anyway), or copy WinDivert.dll and \
-                 WinDivert64.sys there yourself",
+                "capture library was not found: on Windows PktMon requires Windows 10 2004+ \
+                 (PktMonApi.dll), and the optional WinDivert build requires WinDivert.dll",
+            ),
+            Self::SessionBusy(_) => Some(
+                "another Packet Monitor (pktmon) session is currently active; close it before \
+                 starting a new capture",
+            ),
+            #[cfg(windows)]
+            Self::PermissionDenied { .. } => Some(
+                "access denied: Windows Packet Monitor (PktMon) requires Administrator \
+                 privileges; run from an elevated process",
             ),
             #[cfg(target_os = "linux")]
             Self::PermissionDenied { .. } => Some(
@@ -122,6 +171,10 @@ impl CaptureError {
                  `sudo setcap cap_net_raw,cap_net_admin=eip <path to zzzcli>` (and to zzzgui \
                  if you use the window)",
             ),
+            #[cfg(not(any(windows, target_os = "linux")))]
+            Self::PermissionDenied { .. } => {
+                Some("live capture requires elevated privileges on this platform")
+            }
             #[cfg(target_os = "linux")]
             Self::DeviceUnavailable { .. } => Some(
                 "install libpcap (Debian/Ubuntu: `sudo apt install libpcap0.8`; Fedora: \
@@ -140,8 +193,8 @@ impl CaptureError {
 impl fmt::Display for CaptureError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::DllMissing => write!(f, "WinDivert.dll not found"),
-            Self::MissingFunction(name) => write!(f, "WinDivert.dll does not export {name}"),
+            Self::DllMissing => write!(f, "capture library DLL not found"),
+            Self::MissingFunction(name) => write!(f, "capture library does not export {name}"),
             Self::OpenFailed { filter, code } => {
                 write!(
                     f,
@@ -150,13 +203,16 @@ impl fmt::Display for CaptureError {
             }
             Self::RecvFailed(code) => write!(f, "WinDivertRecv failed with Win32 error {code}"),
             Self::BufferTooSmall => write!(f, "captured packet did not fit in the buffer"),
+            Self::SessionBusy(message) => write!(f, "pktmon session is busy: {message}"),
+            Self::PktMonFailed { operation, code } => {
+                write!(f, "PktMon {operation} failed with status 0x{code:08X}")
+            }
             #[cfg(target_os = "linux")]
             Self::DeviceUnavailable { device, message } => {
                 write!(f, "could not open capture device {device:?}: {message}")
             }
-            #[cfg(target_os = "linux")]
             Self::PermissionDenied { device } => {
-                write!(f, "permission denied opening capture device {device:?}")
+                write!(f, "permission denied opening capture backend {device:?}")
             }
             #[cfg(target_os = "linux")]
             Self::FilterRejected { filter, message } => {

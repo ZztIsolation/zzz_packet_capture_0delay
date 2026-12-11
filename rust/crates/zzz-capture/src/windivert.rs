@@ -129,12 +129,23 @@ impl Drop for Functions {
     }
 }
 
+struct ModuleGuard(*mut c_void);
+
+impl Drop for ModuleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { FreeLibrary(self.0) };
+        }
+    }
+}
+
 fn load() -> Result<Functions, CaptureError> {
     let name: Vec<u16> = "WinDivert.dll\0".encode_utf16().collect();
     let module = unsafe { LoadLibraryW(name.as_ptr()) };
     if module.is_null() {
         return Err(CaptureError::DllMissing);
     }
+    let mut guard = ModuleGuard(module);
 
     let symbol = |name: &'static str| -> Result<*mut c_void, CaptureError> {
         let c_name = CString::new(name).expect("no NUL in a literal");
@@ -149,25 +160,42 @@ fn load() -> Result<Functions, CaptureError> {
     // SAFETY: each symbol is transmuted to the signature windivert.h declares.
     // The annotations are spelled out rather than inferred so a signature drift is
     // visible in the diff.
+    let open = unsafe { std::mem::transmute::<*mut c_void, OpenFn>(symbol("WinDivertOpen")?) };
+    let recv = unsafe { std::mem::transmute::<*mut c_void, RecvFn>(symbol("WinDivertRecv")?) };
+    let set_param =
+        unsafe { std::mem::transmute::<*mut c_void, SetParamFn>(symbol("WinDivertSetParam")?) };
+    let shutdown =
+        unsafe { std::mem::transmute::<*mut c_void, ShutdownFn>(symbol("WinDivertShutdown")?) };
+    let close = unsafe { std::mem::transmute::<*mut c_void, CloseFn>(symbol("WinDivertClose")?) };
+    guard.0 = std::ptr::null_mut();
     Ok(Functions {
         module,
-        open: unsafe { std::mem::transmute::<*mut c_void, OpenFn>(symbol("WinDivertOpen")?) },
-        recv: unsafe { std::mem::transmute::<*mut c_void, RecvFn>(symbol("WinDivertRecv")?) },
-        set_param: unsafe {
-            std::mem::transmute::<*mut c_void, SetParamFn>(symbol("WinDivertSetParam")?)
-        },
-        shutdown: unsafe {
-            std::mem::transmute::<*mut c_void, ShutdownFn>(symbol("WinDivertShutdown")?)
-        },
-        close: unsafe { std::mem::transmute::<*mut c_void, CloseFn>(symbol("WinDivertClose")?) },
+        open,
+        recv,
+        set_param,
+        shutdown,
+        close,
     })
+}
+
+fn normalize_ports(ports: &[u16]) -> Vec<u16> {
+    let mut out = Vec::new();
+    for &port in ports {
+        if port != 0 && !out.contains(&port) {
+            out.push(port);
+        }
+    }
+    if out.is_empty() {
+        out.push(crate::GAME_PORT);
+    }
+    out
 }
 
 struct Inner {
     functions: Functions,
     handle: AtomicIsize,
     stopped: AtomicBool,
-    port: u16,
+    ports: Vec<u16>,
     packets: AtomicU64,
     skipped: AtomicU64,
     direction_conflicts: AtomicU64,
@@ -198,11 +226,33 @@ impl Capture {
         format!("udp.DstPort == {port} or udp.SrcPort == {port}")
     }
 
+    pub fn ports_filter(ports: &[u16]) -> String {
+        let normalized = normalize_ports(ports);
+        if normalized.len() == 1 {
+            return Self::port_filter(normalized[0]);
+        }
+        normalized
+            .iter()
+            .map(|port| format!("(udp.DstPort == {port} or udp.SrcPort == {port})"))
+            .collect::<Vec<_>>()
+            .join(" or ")
+    }
+
     pub fn open(port: u16) -> Result<Self, CaptureError> {
         Self::open_filtered(&Self::port_filter(port), port)
     }
 
+    pub fn open_ports(ports: &[u16]) -> Result<Self, CaptureError> {
+        let normalized = normalize_ports(ports);
+        let filter = Self::ports_filter(&normalized);
+        Self::open_filtered_ports(&filter, normalized)
+    }
+
     pub fn open_filtered(filter: &str, port: u16) -> Result<Self, CaptureError> {
+        Self::open_filtered_ports(filter, normalize_ports(&[port]))
+    }
+
+    fn open_filtered_ports(filter: &str, ports: Vec<u16>) -> Result<Self, CaptureError> {
         let functions = load()?;
         let filter_c = CString::new(filter)
             .map_err(|_| CaptureError::Unsupported("filter contains a NUL byte"))?;
@@ -238,7 +288,7 @@ impl Capture {
                 functions,
                 handle: AtomicIsize::new(handle as isize),
                 stopped: AtomicBool::new(false),
-                port,
+                ports,
                 packets: AtomicU64::new(0),
                 skipped: AtomicU64::new(0),
                 direction_conflicts: AtomicU64::new(0),
@@ -300,7 +350,9 @@ impl Capture {
         // The driver filter already restricts this, but the C++ version checks
         // again in code and so do we: a filter change should not silently feed
         // another port's traffic into the KCP parser.
-        if udp.source_port != self.inner.port && udp.destination_port != self.inner.port {
+        let matched_src = self.inner.ports.contains(&udp.source_port);
+        let matched_dst = self.inner.ports.contains(&udp.destination_port);
+        if !matched_src && !matched_dst {
             return None;
         }
 
@@ -309,7 +361,7 @@ impl Capture {
         // 20501 means the packet is ours. WinDivert also reports the direction in
         // the address and the two agree in practice; a disagreement is counted so
         // it shows up in the summary instead of quietly halving the KCP input.
-        let outgoing = udp.destination_port == self.inner.port;
+        let outgoing = matched_dst;
         if outgoing != address_is_outbound(address) {
             self.inner
                 .direction_conflicts
@@ -358,6 +410,14 @@ impl Capture {
     /// direction. Zero is what a healthy capture reports.
     pub fn direction_conflicts(&self) -> u64 {
         self.inner.direction_conflicts.load(Ordering::Relaxed)
+    }
+
+    pub fn missed_packets(&self) -> u64 {
+        0
+    }
+
+    pub fn diagnostics_summary(&self) -> Option<String> {
+        None
     }
 }
 
@@ -445,6 +505,18 @@ mod tests {
             GAME_PORT
         );
         assert_eq!(parse_udp(&server_to_client).unwrap().source_port, GAME_PORT);
+    }
+
+    #[test]
+    fn ports_filter_builds_single_and_multi_port_expressions() {
+        assert_eq!(
+            ports_filter(&[20501]),
+            "udp.DstPort == 20501 or udp.SrcPort == 20501"
+        );
+        assert_eq!(
+            ports_filter(&[20501, 20502]),
+            "(udp.DstPort == 20501 or udp.SrcPort == 20501 or udp.DstPort == 20502 or udp.SrcPort == 20502)"
+        );
     }
 
     fn ipv4_udp(source: u16, destination: u16, payload: &[u8]) -> Vec<u8> {

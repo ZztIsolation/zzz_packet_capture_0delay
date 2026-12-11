@@ -36,6 +36,19 @@ const BUFFER_SIZE: i32 = 64 * 1024 * 1024;
 /// platforms; 100 ms is invisible next to KCP's own timers.
 const READ_TIMEOUT_MS: i32 = 100;
 
+fn normalize_ports(ports: &[u16]) -> Vec<u16> {
+    let mut out = Vec::new();
+    for &port in ports {
+        if port != 0 && !out.contains(&port) {
+            out.push(port);
+        }
+    }
+    if out.is_empty() {
+        out.push(crate::GAME_PORT);
+    }
+    out
+}
+
 struct Inner {
     // Declared before `capture` so the breakloop handle is dropped before the
     // pcap handle it points at.
@@ -43,7 +56,7 @@ struct Inner {
     capture: Mutex<PcapCapture<Active>>,
     linktype: i32,
     stopped: AtomicBool,
-    port: u16,
+    ports: Vec<u16>,
     packets: AtomicU64,
     skipped: AtomicU64,
 }
@@ -63,10 +76,29 @@ impl Capture {
         format!("udp port {port}")
     }
 
+    pub fn ports_filter(ports: &[u16]) -> String {
+        let normalized = normalize_ports(ports);
+        if normalized.len() == 1 {
+            return Self::port_filter(normalized[0]);
+        }
+        normalized
+            .iter()
+            .map(|port| format!("udp port {port}"))
+            .collect::<Vec<_>>()
+            .join(" or ")
+    }
+
     /// Open the default device (`any`, or `ZZZ_CAPTURE_DEVICE` if set).
     pub fn open(port: u16) -> Result<Self, CaptureError> {
         let device = device();
         Self::open_on(&device, port)
+    }
+
+    pub fn open_ports(ports: &[u16]) -> Result<Self, CaptureError> {
+        let normalized = normalize_ports(ports);
+        let filter = Self::ports_filter(&normalized);
+        let device = device();
+        Self::open_on_filtered_ports(&device, &filter, normalized)
     }
 
     /// Open `device` for `port`.
@@ -81,6 +113,14 @@ impl Capture {
     }
 
     fn open_on_filtered(device: &str, filter: &str, port: u16) -> Result<Self, CaptureError> {
+        Self::open_on_filtered_ports(device, filter, normalize_ports(&[port]))
+    }
+
+    fn open_on_filtered_ports(
+        device: &str,
+        filter: &str,
+        ports: Vec<u16>,
+    ) -> Result<Self, CaptureError> {
         let inactive = PcapCapture::from_device(device)
             .map_err(|error| open_error(device, error))?
             .snaplen(SNAPLEN)
@@ -106,7 +146,7 @@ impl Capture {
                 capture: Mutex::new(capture),
                 linktype,
                 stopped: AtomicBool::new(false),
-                port,
+                ports,
                 packets: AtomicU64::new(0),
                 skipped: AtomicU64::new(0),
             }),
@@ -134,8 +174,9 @@ impl Capture {
                         self.inner.skipped.fetch_add(1, Ordering::Relaxed);
                         continue;
                     };
-                    if udp.source_port != self.inner.port && udp.destination_port != self.inner.port
-                    {
+                    let matched_src = self.inner.ports.contains(&udp.source_port);
+                    let matched_dst = self.inner.ports.contains(&udp.destination_port);
+                    if !matched_src && !matched_dst {
                         self.inner.skipped.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
@@ -144,7 +185,7 @@ impl Capture {
                     // decides it: the client sends to 20501, so a destination
                     // of 20501 means the packet is ours. Linux has no
                     // equivalent of WinDivert's Outbound bit to cross-check.
-                    let outgoing = udp.destination_port == self.inner.port;
+                    let outgoing = matched_dst;
                     self.inner.packets.fetch_add(1, Ordering::Relaxed);
                     return Ok(Some(Packet {
                         direction: if outgoing {
@@ -191,6 +232,14 @@ impl Capture {
     /// print the same summary on both platforms.
     pub fn direction_conflicts(&self) -> u64 {
         0
+    }
+
+    pub fn missed_packets(&self) -> u64 {
+        0
+    }
+
+    pub fn diagnostics_summary(&self) -> Option<String> {
+        None
     }
 }
 
