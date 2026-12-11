@@ -559,8 +559,7 @@ pub(crate) fn run(
     if dump.is_empty() {
         return Err(format!("{}: the dump has no packets", input.display()));
     }
-    let data =
-        GameData::load_with_overrides(datamine, nap).map_err(|error| error.to_string())?;
+    let data = GameData::load_with_overrides(datamine, nap).map_err(|error| error.to_string())?;
     let (label, seed_value) = choose(&dump, &data, region, seed)?;
     println!("# {} packets, {label} ({seed_value:016X})", dump.len());
 

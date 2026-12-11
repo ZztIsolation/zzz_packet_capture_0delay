@@ -200,7 +200,8 @@ mod tests {
             r#"[{"name":"TEST_CMD","cmd_id":9999,"fields":[{"number":1,"name":"f1","type":"uint32","repeated":false,"is_native_type":true,"is_enum":false,"xor_value":42}]}]"#,
         )
         .unwrap();
-        let loaded = GameData::load_with_overrides(None, Some(&valid_nap)).expect("valid nap override");
+        let loaded =
+            GameData::load_with_overrides(None, Some(&valid_nap)).expect("valid nap override");
         assert_eq!(loaded.proto_entries.len(), 1);
         assert!(loaded.nap.entry_by_cmd(9999).is_some());
 

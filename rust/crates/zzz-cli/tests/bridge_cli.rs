@@ -689,7 +689,10 @@ fn bridge_supports_external_nap_override_and_emits_integrity_and_server() {
     assert_eq!(status["integrity"]["missedPackets"], 0);
     assert_eq!(status["integrity"]["kcpGapsSkipped"], 0);
     assert_eq!(
-        status["integrity"]["missingCategories"].as_array().unwrap().len(),
+        status["integrity"]["missingCategories"]
+            .as_array()
+            .unwrap()
+            .len(),
         0
     );
 

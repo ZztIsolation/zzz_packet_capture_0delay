@@ -908,8 +908,7 @@ fn replay(
     );
     structure_report(&dump);
 
-    let data =
-        GameData::load_with_overrides(datamine, nap).map_err(|error| error.to_string())?;
+    let data = GameData::load_with_overrides(datamine, nap).map_err(|error| error.to_string())?;
     let candidates = candidate_seeds(&data, region, seed)?;
     println!(
         "\nDecoding against the embedded data ({} regions)",
@@ -1026,6 +1025,7 @@ fn compare_json(
 /// shapes `datamine.json` is keyed on — a request with one repeated `uint32`
 /// list, a notify whose field is a nested message with an avatar list and a
 /// `uint32` list — without decoding anything by hand.
+#[allow(clippy::too_many_arguments)]
 fn probe(
     input: &Path,
     region: Option<&str>,
@@ -1040,8 +1040,7 @@ fn probe(
     if dump.is_empty() {
         return Err(format!("{}: the dump has no packets", input.display()));
     }
-    let data =
-        GameData::load_with_overrides(datamine, nap).map_err(|error| error.to_string())?;
+    let data = GameData::load_with_overrides(datamine, nap).map_err(|error| error.to_string())?;
     let candidates = candidate_seeds(&data, region, seed)?;
     let (chosen, detection) = choose_seed(&dump, &data, &candidates);
     for line in &detection {
@@ -1291,6 +1290,7 @@ fn report_export(data: &GameData, scanner: &Scanner<'_>) {
 /// The report goes to stderr when the JSON goes to stdout, so
 /// `zzzcli export --in capture.json > zod.json` leaves a file the optimizer can
 /// read with nothing in front of it.
+#[allow(clippy::too_many_arguments)]
 fn export(
     input: &Path,
     region: Option<&str>,
@@ -1311,8 +1311,7 @@ fn export(
     };
 
     let dump = Dump::load(input).map_err(|error| error.to_string())?;
-    let data =
-        GameData::load_with_overrides(datamine, nap).map_err(|error| error.to_string())?;
+    let data = GameData::load_with_overrides(datamine, nap).map_err(|error| error.to_string())?;
     let candidates = candidate_seeds(&data, region, seed)?;
     let (chosen, detection) = choose_seed(&dump, &data, &candidates);
     for line in detection {
@@ -1508,8 +1507,7 @@ fn live(options: LiveOptions<'_>) -> Result<(), String> {
         nap,
     } = options;
 
-    let data =
-        GameData::load_with_overrides(datamine, nap).map_err(|error| error.to_string())?;
+    let data = GameData::load_with_overrides(datamine, nap).map_err(|error| error.to_string())?;
     let candidates = candidate_seeds(&data, region, seed)?;
 
     let server = zzz_live::Server::new();
@@ -2465,8 +2463,14 @@ mod tests {
             resolve_export_server_label("--seed", cn_seed, &data).as_deref(),
             Some("CN")
         );
-        assert_eq!(resolve_export_server_label("--seed", 0xDEAD_BEEF, &data), None);
-        assert_eq!(resolve_export_server_label("custom", 0xDEAD_BEEF, &data), None);
+        assert_eq!(
+            resolve_export_server_label("--seed", 0xDEAD_BEEF, &data),
+            None
+        );
+        assert_eq!(
+            resolve_export_server_label("custom", 0xDEAD_BEEF, &data),
+            None
+        );
         assert_eq!(
             resolve_export_server_label("Europe", cn_seed, &data).as_deref(),
             Some("Europe")

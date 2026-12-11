@@ -52,10 +52,7 @@ pub struct SnapshotAccount {
 impl SnapshotAccount {
     pub fn is_empty(&self) -> bool {
         self.uid.as_deref().map_or(true, |s| s.trim().is_empty())
-            && self
-                .server
-                .as_deref()
-                .map_or(true, |s| s.trim().is_empty())
+            && self.server.as_deref().map_or(true, |s| s.trim().is_empty())
     }
 }
 

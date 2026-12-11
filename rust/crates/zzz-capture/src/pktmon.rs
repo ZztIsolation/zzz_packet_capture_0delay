@@ -38,10 +38,9 @@ use windows_sys::Win32::System::Diagnostics::Etw::{
     TdhGetProperty, CONTROLTRACE_HANDLE, EVENT_CONTROL_CODE_DISABLE_PROVIDER,
     EVENT_CONTROL_CODE_ENABLE_PROVIDER, EVENT_RECORD, EVENT_TRACE_CONTROL_FLUSH,
     EVENT_TRACE_CONTROL_QUERY, EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_LOGFILEW,
-    EVENT_TRACE_PROPERTIES,
-    EVENT_TRACE_REAL_TIME_MODE, PROCESSTRACE_HANDLE, PROCESS_TRACE_MODE_EVENT_RECORD,
-    PROCESS_TRACE_MODE_REAL_TIME, PROPERTY_DATA_DESCRIPTOR, TRACE_LEVEL_INFORMATION,
-    WNODE_FLAG_TRACED_GUID,
+    EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE, PROCESSTRACE_HANDLE,
+    PROCESS_TRACE_MODE_EVENT_RECORD, PROCESS_TRACE_MODE_REAL_TIME, PROPERTY_DATA_DESCRIPTOR,
+    TRACE_LEVEL_INFORMATION, WNODE_FLAG_TRACED_GUID,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
@@ -1258,10 +1257,7 @@ impl LegacyFilter {
     fn udp_port(port: u16) -> Self {
         let mut name = [0u8; 128];
         let label = format!("ZZZ UDP {port}");
-        let name_bytes: Vec<u8> = label
-            .encode_utf16()
-            .flat_map(u16::to_le_bytes)
-            .collect();
+        let name_bytes: Vec<u8> = label.encode_utf16().flat_map(u16::to_le_bytes).collect();
         let copy_len = name_bytes.len().min(126);
         name[..copy_len].copy_from_slice(&name_bytes[..copy_len]);
         Self {
@@ -2066,10 +2062,7 @@ impl Capture {
                 legacy.query_missed_packets();
             }
         }
-        self.inner
-            .counters
-            .missed_packets
-            .load(Ordering::Acquire)
+        self.inner.counters.missed_packets.load(Ordering::Acquire)
     }
 
     /// Compact runtime diagnostic summary for startup and timeout logs.
@@ -2507,7 +2500,13 @@ mod tests {
         // Secondary port 20502 passes cleanly.
         let alt_ip = ipv4_udp(20502, 51000, b"alt-port-kcp");
         let alt_eth = ethernet_frame(0x0800, &alt_ip);
-        sink.deliver(PKTMON_PAYLOAD_ETHERNET, &alt_eth, 500, 1, Some(PKTMON_DIR_IN));
+        sink.deliver(
+            PKTMON_PAYLOAD_ETHERNET,
+            &alt_eth,
+            500,
+            1,
+            Some(PKTMON_DIR_IN),
+        );
         let pkt = rx.try_recv().expect("secondary port delivered");
         assert_eq!(pkt.direction, Direction::Incoming);
         assert_eq!(pkt.data, b"alt-port-kcp");
@@ -2581,7 +2580,13 @@ mod tests {
         // First copy: encrypted 802.11 frame (high nibble 4 on byte 0!) with group=77, num=1.
         let mut encrypted_wifi = vec![0u8; 40];
         encrypted_wifi[0..2].copy_from_slice(&0x4048u16.to_le_bytes()); // Data + Protected + subtype 4
-        sink.deliver(PKTMON_PAYLOAD_WIFI, &encrypted_wifi, 77, 1, Some(PKTMON_DIR_RX));
+        sink.deliver(
+            PKTMON_PAYLOAD_WIFI,
+            &encrypted_wifi,
+            77,
+            1,
+            Some(PKTMON_DIR_RX),
+        );
         assert!(rx.try_recv().is_err());
 
         // Second copy: PPPoE (0x8864) outer frame with same (77, 1).
@@ -2591,17 +2596,37 @@ mod tests {
 
         // Third copy: outer VPN UDP packet on non-game port with same (77, 1).
         let outer_vpn = ethernet_frame(0x0800, &ipv4_udp(51820, 51820, b"wireguard"));
-        sink.deliver(PKTMON_PAYLOAD_ETHERNET, &outer_vpn, 77, 1, Some(PKTMON_DIR_RX));
+        sink.deliver(
+            PKTMON_PAYLOAD_ETHERNET,
+            &outer_vpn,
+            77,
+            1,
+            Some(PKTMON_DIR_RX),
+        );
         assert!(rx.try_recv().is_err());
 
         // Fourth copy: plaintext Ethernet/IP game packet with the SAME (77, 1) must still succeed!
         let plain_eth = ethernet_frame(0x0800, &ipv4_udp(GAME_PORT, 54321, b"plaintext-kcp"));
-        sink.deliver(PKTMON_PAYLOAD_ETHERNET, &plain_eth, 77, 1, Some(PKTMON_DIR_RX));
-        let delivered = rx.try_recv().expect("plaintext copy must not be blacklisted");
+        sink.deliver(
+            PKTMON_PAYLOAD_ETHERNET,
+            &plain_eth,
+            77,
+            1,
+            Some(PKTMON_DIR_RX),
+        );
+        let delivered = rx
+            .try_recv()
+            .expect("plaintext copy must not be blacklisted");
         assert_eq!(delivered.data, b"plaintext-kcp");
 
         // Fifth copy: duplicate plaintext copy with same (77, 1) IS deduplicated.
-        sink.deliver(PKTMON_PAYLOAD_ETHERNET, &plain_eth, 77, 1, Some(PKTMON_DIR_RX));
+        sink.deliver(
+            PKTMON_PAYLOAD_ETHERNET,
+            &plain_eth,
+            77,
+            1,
+            Some(PKTMON_DIR_RX),
+        );
         assert!(rx.try_recv().is_err());
         assert_eq!(counters.packets.load(Ordering::Relaxed), 1);
     }

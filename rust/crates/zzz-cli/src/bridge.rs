@@ -52,10 +52,17 @@ const FRESH_SESSION_MAX_START_SN: u32 = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum KcpPacketKind {
-    Handshake { conv_le: Option<u32>, conv_be: Option<u32> },
+    Handshake {
+        conv_le: Option<u32>,
+        conv_be: Option<u32>,
+    },
     Disconnect,
-    FreshSegment { conv: u32 },
-    MidSessionSegment { conv: u32 },
+    FreshSegment {
+        conv: u32,
+    },
+    MidSessionSegment {
+        conv: u32,
+    },
     Other,
 }
 
@@ -640,20 +647,18 @@ pub fn run(options: BridgeOptions) -> ExitCode {
         }
     }
 
-    let data = match GameData::load_with_overrides(
-        options.datamine.as_deref(),
-        options.nap.as_deref(),
-    ) {
-        Ok(data) => data,
-        Err(error) => {
-            publisher.emit(
-                "failed",
-                Some("INTERNAL_ERROR"),
-                format!("Failed to load game data: {error}"),
-            );
-            return ExitCode::FAILURE;
-        }
-    };
+    let data =
+        match GameData::load_with_overrides(options.datamine.as_deref(), options.nap.as_deref()) {
+            Ok(data) => data,
+            Err(error) => {
+                publisher.emit(
+                    "failed",
+                    Some("INTERNAL_ERROR"),
+                    format!("Failed to load game data: {error}"),
+                );
+                return ExitCode::FAILURE;
+            }
+        };
 
     let (candidates, preset_region) = match resolve_bridge_candidates(&data, &options.region) {
         Ok(result) => result,
@@ -806,10 +811,14 @@ pub fn run(options: BridgeOptions) -> ExitCode {
         };
         let integrity = evaluate_capture_integrity(scanner, missed_packets, settled_by_timeout);
         publisher.status.integrity = Some(integrity.clone());
-        let account = publisher.status.region.clone().map(|server| SnapshotAccount {
-            uid: None,
-            server: Some(server),
-        });
+        let account = publisher
+            .status
+            .region
+            .clone()
+            .map(|server| SnapshotAccount {
+                uid: None,
+                server: Some(server),
+            });
         let snapshot = AccountSnapshot::from_inventory_with_account(scanner.inventory(), account);
         if let Err(error) = publisher.write_snapshot(&snapshot) {
             publisher.emit("failed", Some("INTERNAL_ERROR"), error);
@@ -1096,11 +1105,16 @@ pub fn run(options: BridgeOptions) -> ExitCode {
 
                         if options.mode == BridgeMode::Live && !inv.is_empty() {
                             let account =
-                                publisher.status.region.clone().map(|server| SnapshotAccount {
-                                    uid: None,
-                                    server: Some(server),
-                                });
-                            let snapshot = AccountSnapshot::from_inventory_with_account(inv, account);
+                                publisher
+                                    .status
+                                    .region
+                                    .clone()
+                                    .map(|server| SnapshotAccount {
+                                        uid: None,
+                                        server: Some(server),
+                                    });
+                            let snapshot =
+                                AccountSnapshot::from_inventory_with_account(inv, account);
                             let changed = last_published_snapshot
                                 .as_ref()
                                 .map_or(true, |prev| !prev.data_eq(&snapshot));
@@ -1165,11 +1179,16 @@ pub fn run(options: BridgeOptions) -> ExitCode {
                         }
                         if options.mode == BridgeMode::Live && !inv.is_empty() {
                             let account =
-                                publisher.status.region.clone().map(|server| SnapshotAccount {
-                                    uid: None,
-                                    server: Some(server),
-                                });
-                            let snapshot = AccountSnapshot::from_inventory_with_account(inv, account);
+                                publisher
+                                    .status
+                                    .region
+                                    .clone()
+                                    .map(|server| SnapshotAccount {
+                                        uid: None,
+                                        server: Some(server),
+                                    });
+                            let snapshot =
+                                AccountSnapshot::from_inventory_with_account(inv, account);
                             publisher.status.integrity =
                                 Some(evaluate_capture_integrity(&active, 0, false));
                             if let Err(error) = publisher.write_snapshot(&snapshot) {
@@ -1560,8 +1579,8 @@ mod tests {
         );
 
         // Replay golden session to verify clean complete capture vs missed packets.
-        let dump_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../testdata/golden/3.4-session.json");
+        let dump_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/golden/3.4-session.json");
         let dump = Dump::load(&dump_path).expect("golden 3.4 dump");
         let mut full_scanner = Scanner::new(XorPad::for_region(seed), &data.datamine, &data.nap);
         for pkt in &dump.packets {
@@ -1591,10 +1610,18 @@ mod tests {
         )));
         #[cfg(windows)]
         {
-            assert!(is_retryable_rename_error(&std::io::Error::from_raw_os_error(5)));
-            assert!(is_retryable_rename_error(&std::io::Error::from_raw_os_error(32)));
-            assert!(is_retryable_rename_error(&std::io::Error::from_raw_os_error(33)));
-            assert!(!is_retryable_rename_error(&std::io::Error::from_raw_os_error(2)));
+            assert!(is_retryable_rename_error(
+                &std::io::Error::from_raw_os_error(5)
+            ));
+            assert!(is_retryable_rename_error(
+                &std::io::Error::from_raw_os_error(32)
+            ));
+            assert!(is_retryable_rename_error(
+                &std::io::Error::from_raw_os_error(33)
+            ));
+            assert!(!is_retryable_rename_error(
+                &std::io::Error::from_raw_os_error(2)
+            ));
         }
     }
 }

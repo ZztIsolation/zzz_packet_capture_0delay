@@ -168,8 +168,9 @@ impl Ipv4Reassembler {
     }
 
     fn evict_expired(&mut self, now_sec: i64) {
-        self.entries
-            .retain(|_, buf| now_sec.saturating_sub(buf.created_at_sec) <= IPV4_REASSEMBLY_TTL_SECS);
+        self.entries.retain(|_, buf| {
+            now_sec.saturating_sub(buf.created_at_sec) <= IPV4_REASSEMBLY_TTL_SECS
+        });
     }
 }
 
@@ -488,7 +489,9 @@ mod tests {
 
         // After TTL expires, an unrelated second fragment evicts the stale one.
         let frag_other = make_ipv4_fragment(0x8888, 0, true, &[1u8; 16]);
-        assert!(reassembler.process_ip(&frag_other, 10 + IPV4_REASSEMBLY_TTL_SECS + 1).is_none());
+        assert!(reassembler
+            .process_ip(&frag_other, 10 + IPV4_REASSEMBLY_TTL_SECS + 1)
+            .is_none());
         assert_eq!(reassembler.entries.len(), 1);
     }
 
@@ -527,7 +530,9 @@ mod tests {
         let frag2_conflict = make_ipv4_fragment(0x2222, 16, false, &[0xAA; 4]);
         assert!(reassembler.process_ip(&frag2, 10).is_none());
         assert!(reassembler.process_ip(&frag2_conflict, 10).is_none());
-        let complete = reassembler.process_ip(&frag1, 10).expect("original frag2 intact");
+        let complete = reassembler
+            .process_ip(&frag1, 10)
+            .expect("original frag2 intact");
         assert_eq!(parse_udp(&complete).unwrap().payload, payload);
     }
 }
