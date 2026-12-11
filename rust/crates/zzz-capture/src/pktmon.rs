@@ -22,7 +22,7 @@ use std::collections::VecDeque;
 use std::ffi::{c_void, CString};
 use std::mem::{offset_of, size_of};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -45,7 +45,7 @@ use windows_sys::Win32::System::Diagnostics::Etw::{
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
 use crate::link::parse_frame;
-use crate::packet::parse_udp;
+use crate::packet::{parse_udp, UdpView};
 use crate::{CaptureError, Direction, Packet};
 
 /// `LINKTYPE_ETHERNET`, used when PktMon delivers Ethernet frames.
@@ -56,10 +56,27 @@ const IPPROTO_UDP: u8 = 17;
 /// Official `PacketMonitorInitialize` API version 1.0 (`0x0001_0000`).
 const PACKETMONITOR_API_VERSION: u32 = 0x0001_0000;
 const PACKETMONITOR_MAX_NAME_LENGTH: usize = 64;
+/// Microsoft docs specify allowed `BufferSizeMultiplier` range `1..=10`
+/// (default buffer is 256 KB; 10 => 2.5 MB ring buffer).
+const PACKETMONITOR_BUFFER_SIZE_MULTIPLIER: u16 = 10;
+const PACKETMONITOR_TRUNCATION_SIZE: u16 = 9000;
+/// `PACKETMONITOR_DATA_SOURCE_KIND` enum values.
+const PACKETMONITOR_DATA_SOURCE_KIND_ALL: i32 = 0;
+const PACKETMONITOR_DATA_SOURCE_KIND_NETWORK_INTERFACE: i32 = 1;
+/// `HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER)` (122) and `ERROR_MORE_DATA` (234).
+const HRESULT_INSUFFICIENT_BUFFER: u32 = 0x8007_007A;
+const HRESULT_MORE_DATA: u32 = 0x8007_00EA;
+
+/// `PACKETMONITOR_STREAM_EVENT_KIND` enum values.
+const STREAM_EVENT_STARTED: u32 = 0;
+const STREAM_EVENT_STOPPED: u32 = 1;
+const STREAM_EVENT_FATAL_ERROR: u32 = 2;
+const STREAM_EVENT_PROCESS_INFO: u32 = 3;
 
 /// PktMon packet payload type tags (`PKTMON_PACKET_TYPE`).
 const PKTMON_PAYLOAD_UNKNOWN: u16 = 0;
 const PKTMON_PAYLOAD_ETHERNET: u16 = 1;
+const PKTMON_PAYLOAD_WIFI: u16 = 2;
 const PKTMON_PAYLOAD_IP: u16 = 3;
 
 /// PktMon direction tags (`PKTMON_DIRECTION_TAG`).
@@ -143,11 +160,64 @@ fn metadata_direction_is_outbound(direction_name: u16) -> Option<bool> {
     }
 }
 
+/// Parses an unencrypted IEEE 802.11 Wi-Fi data frame carrying an LLC/SNAP
+/// IPv4 or IPv6 payload into a [`UdpView`].
+fn parse_wifi_80211(frame: &[u8]) -> Option<UdpView<'_>> {
+    if frame.len() < 24 {
+        return None;
+    }
+    let fc = u16::from_le_bytes([frame[0], frame[1]]);
+    // Type bits [3:2] == 2 (Data); Protected bit 14 == 0 (unencrypted).
+    if (fc & 0x000C) != 0x0008 || (fc & 0x4000) != 0 {
+        return None;
+    }
+    // 4-address WDS header when both ToDS and FromDS are set.
+    let mut header_size = if (fc & 0x0300) == 0x0300 { 30 } else { 24 };
+    // QoS Data subtype (bit 7).
+    if (fc & 0x0080) != 0 {
+        // Reject A-MSDU frames (bit 7 of QoS control).
+        if frame.len() < header_size + 2 || (frame[header_size] & 0x80) != 0 {
+            return None;
+        }
+        header_size += 2;
+        // +HTC / Order bit 15 adds a 4-byte HT Control field.
+        if (fc & 0x8000) != 0 {
+            header_size += 4;
+        }
+    }
+
+    // Some NDIS Native Wi-Fi miniports pad 26/30-byte 802.11 headers to a
+    // 4-byte boundary before LLC/SNAP. Check the exact offset first, then the
+    // 2-byte aligned offset if applicable.
+    let mut candidate_offsets = [header_size, header_size];
+    let candidate_count = if header_size % 4 == 2 {
+        candidate_offsets[1] = header_size + 2;
+        2
+    } else {
+        1
+    };
+
+    for &snap_offset in &candidate_offsets[..candidate_count] {
+        if frame.len() < snap_offset + 8 {
+            continue;
+        }
+        let snap = &frame[snap_offset..snap_offset + 8];
+        if snap[0..5] == [0xAA, 0xAA, 0x03, 0x00, 0x00] && (snap[5] == 0x00 || snap[5] == 0xF8) {
+            let ethertype = u16::from_be_bytes([snap[6], snap[7]]);
+            if ethertype == 0x0800 || ethertype == 0x86DD {
+                return parse_udp(&frame[snap_offset + 8..]);
+            }
+        }
+    }
+    None
+}
+
 /// Parses a raw PktMon packet payload into a game [`Packet`] for `port`.
 ///
 /// Supports Ethernet frames (`PKTMON_PAYLOAD_ETHERNET`, including VLAN tags),
-/// raw IPv4/IPv6 packets (`PKTMON_PAYLOAD_IP`, e.g. Wintun/VPN adapters), and
-/// unknown payloads via fallback probing.
+/// IEEE 802.11 Wi-Fi frames (`PKTMON_PAYLOAD_WIFI`, with Ethernet/IP fallback
+/// for Native Wi-Fi miniports), raw IPv4/IPv6 packets (`PKTMON_PAYLOAD_IP`,
+/// e.g. Wintun/VPN adapters), and unknown payloads via fallback probing.
 fn decode_pktmon_payload(
     packet_type: u16,
     bytes: &[u8],
@@ -156,10 +226,13 @@ fn decode_pktmon_payload(
 ) -> Option<(Packet, bool)> {
     let udp = match packet_type {
         PKTMON_PAYLOAD_ETHERNET => parse_frame(LINKTYPE_ETHERNET, bytes)?,
+        PKTMON_PAYLOAD_WIFI => parse_wifi_80211(bytes)
+            .or_else(|| parse_frame(LINKTYPE_ETHERNET, bytes))
+            .or_else(|| parse_udp(bytes))?,
         PKTMON_PAYLOAD_IP => parse_udp(bytes)?,
-        PKTMON_PAYLOAD_UNKNOWN => {
-            parse_frame(LINKTYPE_ETHERNET, bytes).or_else(|| parse_udp(bytes))?
-        }
+        PKTMON_PAYLOAD_UNKNOWN => parse_frame(LINKTYPE_ETHERNET, bytes)
+            .or_else(|| parse_udp(bytes))
+            .or_else(|| parse_wifi_80211(bytes))?,
         _ => return None,
     };
 
@@ -256,7 +329,13 @@ struct SharedCounters {
     stopped: AtomicBool,
     packets: AtomicU64,
     skipped: AtomicU64,
+    dropped_events: AtomicU64,
+    missed_packets: AtomicU64,
     direction_conflicts: AtomicU64,
+    stream_warnings: AtomicU64,
+    stream_error_code: AtomicU32,
+    stream_fatal: AtomicBool,
+    data_source_count: AtomicUsize,
 }
 
 struct SinkState {
@@ -327,7 +406,10 @@ type PmStream = *mut c_void;
 
 type PmInitializeFn = unsafe extern "system" fn(u32, *mut c_void, *mut PmHandle) -> i32;
 type PmUninitializeFn = unsafe extern "system" fn(PmHandle);
+type PmEnumDataSourcesFn =
+    unsafe extern "system" fn(PmHandle, i32, u8, usize, *mut usize, *mut c_void) -> i32;
 type PmCreateLiveSessionFn = unsafe extern "system" fn(PmHandle, *const u16, *mut PmSession) -> i32;
+type PmAddSingleDataSourceToSessionFn = unsafe extern "system" fn(PmSession, *const c_void) -> i32;
 type PmSetSessionActiveFn = unsafe extern "system" fn(PmSession, u8) -> i32;
 type PmCreateRealtimeStreamFn = unsafe extern "system" fn(
     PmHandle,
@@ -343,6 +425,30 @@ type PmAddCaptureConstraintFn =
 type PmStreamDataCallback =
     unsafe extern "system" fn(*mut c_void, *const PacketMonitorStreamDataDescriptor);
 type PmStreamEventCallback = unsafe extern "system" fn(*mut c_void, *const c_void, u32);
+
+/// Matches `PACKETMONITOR_DATA_SOURCE_LIST`.
+#[repr(C)]
+struct PacketMonitorDataSourceList {
+    num_data_sources: u32,
+    data_sources: [*const c_void; 1],
+}
+
+/// Matches `PACKETMONITOR_STREAM_STOP_INFO_OUT`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PacketMonitorStreamStopInfoOut {
+    is_fatal_error: u8,
+    reason: u32,
+}
+
+/// Matches `PACKETMONITOR_STREAM_PROCESS_INFO_OUT`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PacketMonitorStreamProcessInfoOut {
+    is_warning: u8,
+    reason: u32,
+    packet_length: u64,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -416,13 +522,18 @@ struct PacketMonitorProtocolConstraint {
 }
 
 impl PacketMonitorProtocolConstraint {
-    fn udp_port(port: u16) -> Self {
+    fn udp_port(name_str: &str, port: u16, is_source: bool) -> Self {
         let mut name = [0u16; PACKETMONITOR_MAX_NAME_LENGTH];
-        for (slot, unit) in name.iter_mut().zip("ZZZ UDP".encode_utf16()) {
+        for (slot, unit) in name.iter_mut().zip(
+            name_str
+                .encode_utf16()
+                .take(PACKETMONITOR_MAX_NAME_LENGTH - 1),
+        ) {
             *slot = unit;
         }
-        // Bit 5 = TransportProtocol, Bit 11 = Port1.
-        let is_present = (1u32 << 5) | (1u32 << 11);
+        // Bit 5 = TransportProtocol, Bit 11 = Port1 (source), Bit 12 = Port2 (destination).
+        let port_bit = if is_source { 1u32 << 11 } else { 1u32 << 12 };
+        let is_present = (1u32 << 5) | port_bit;
         Self {
             name,
             is_present,
@@ -436,8 +547,8 @@ impl PacketMonitorProtocolConstraint {
             ip_2: PacketMonitorIpAddress { bytes: [0; 16] },
             ip_1_prefix: 0,
             ip_2_prefix: 0,
-            port_1: port,
-            port_2: 0,
+            port_1: if is_source { port } else { 0 },
+            port_2: if is_source { 0 } else { port },
             tcp_flags: 0,
             encap_type: 0,
             vxlan_port: 0,
@@ -445,12 +556,50 @@ impl PacketMonitorProtocolConstraint {
             bytes: 0,
         }
     }
+
+    fn udp_source_port(port: u16) -> Self {
+        Self::udp_port("ZZZ UDP src", port, true)
+    }
+
+    fn udp_destination_port(port: u16) -> Self {
+        Self::udp_port("ZZZ UDP dst", port, false)
+    }
+}
+
+/// Extracts and bounds-checks the `PACKETMONITOR_DATA_SOURCE_SPECIFICATION`
+/// pointer table from a `PacketMonitorEnumDataSources` output buffer.
+fn extract_data_source_pointers(
+    buffer: &[u64],
+    valid_bytes: usize,
+) -> Result<Vec<*const c_void>, CaptureError> {
+    let available = std::mem::size_of_val(buffer).min(valid_bytes);
+    if available < size_of::<PacketMonitorDataSourceList>() {
+        return Ok(Vec::new());
+    }
+    let list = unsafe { &*(buffer.as_ptr() as *const PacketMonitorDataSourceList) };
+    let count = list.num_data_sources as usize;
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let header_offset = offset_of!(PacketMonitorDataSourceList, data_sources);
+    let max_entries = available.saturating_sub(header_offset) / size_of::<*const c_void>();
+    if count > max_entries {
+        return Err(CaptureError::PktMonFailed {
+            operation: "PacketMonitorEnumDataSources(bounds)",
+            code: list.num_data_sources,
+        });
+    }
+    let first_ptr = ptr::addr_of!(list.data_sources) as *const *const c_void;
+    let slice = unsafe { std::slice::from_raw_parts(first_ptr, count) };
+    Ok(slice.iter().copied().filter(|p| !p.is_null()).collect())
 }
 
 struct RealtimeApi {
     initialize: PmInitializeFn,
     uninitialize: PmUninitializeFn,
+    enum_data_sources: PmEnumDataSourcesFn,
     create_live_session: PmCreateLiveSessionFn,
+    add_single_data_source_to_session: PmAddSingleDataSourceToSessionFn,
     set_session_active: PmSetSessionActiveFn,
     create_realtime_stream: PmCreateRealtimeStreamFn,
     attach_output_to_session: PmAttachOutputToSessionFn,
@@ -464,7 +613,12 @@ impl RealtimeApi {
         Some(Self {
             initialize: load_symbol(module, "PacketMonitorInitialize")?,
             uninitialize: load_symbol(module, "PacketMonitorUninitialize")?,
+            enum_data_sources: load_symbol(module, "PacketMonitorEnumDataSources")?,
             create_live_session: load_symbol(module, "PacketMonitorCreateLiveSession")?,
+            add_single_data_source_to_session: load_symbol(
+                module,
+                "PacketMonitorAddSingleDataSourceToSession",
+            )?,
             set_session_active: load_symbol(module, "PacketMonitorSetSessionActive")?,
             create_realtime_stream: load_symbol(module, "PacketMonitorCreateRealtimeStream")?,
             attach_output_to_session: load_symbol(module, "PacketMonitorAttachOutputToSession")?,
@@ -473,13 +627,137 @@ impl RealtimeApi {
             add_capture_constraint: load_symbol(module, "PacketMonitorAddCaptureConstraint")?,
         })
     }
+
+    fn attach_data_sources(
+        &self,
+        handle: PmHandle,
+        session: PmSession,
+        kind: i32,
+    ) -> Result<usize, CaptureError> {
+        let mut capacity: usize = 0;
+        let mut buffer: Vec<u64> = Vec::new();
+        for _ in 0..8 {
+            let mut needed: usize = 0;
+            let buf_ptr = if buffer.is_empty() {
+                ptr::null_mut()
+            } else {
+                buffer.as_mut_ptr() as *mut c_void
+            };
+            let buf_bytes = std::mem::size_of_val(buffer.as_slice());
+            // showHidden = 0 (FALSE) suppresses duplicate component registrations
+            // per Microsoft PacketMonitorEnumDataSources documentation.
+            let hr = unsafe {
+                (self.enum_data_sources)(handle, kind, 0, buf_bytes, &mut needed, buf_ptr)
+            };
+            let raw = hr as u32;
+            let needs_resize =
+                (hr >= 0 || raw == HRESULT_INSUFFICIENT_BUFFER || raw == HRESULT_MORE_DATA)
+                    && needed > buf_bytes;
+            if needs_resize {
+                capacity = needed;
+                buffer.resize(capacity.div_ceil(size_of::<u64>()), 0);
+                continue;
+            }
+            if hr < 0 {
+                return Err(classify_hresult("PacketMonitorEnumDataSources", hr));
+            }
+            let valid_bytes = if needed > 0 {
+                needed.min(buf_bytes)
+            } else {
+                buf_bytes
+            };
+            let pointers = extract_data_source_pointers(&buffer, valid_bytes)?;
+            if pointers.is_empty() {
+                return Ok(0);
+            }
+            let mut attached = 0usize;
+            let mut last_error: Option<i32> = None;
+            for source_ptr in pointers {
+                let add_hr =
+                    unsafe { (self.add_single_data_source_to_session)(session, source_ptr) };
+                if add_hr >= 0 {
+                    attached += 1;
+                } else {
+                    last_error = Some(add_hr);
+                }
+            }
+            if attached > 0 {
+                return Ok(attached);
+            }
+            if let Some(err_hr) = last_error {
+                return Err(classify_hresult(
+                    "PacketMonitorAddSingleDataSourceToSession",
+                    err_hr,
+                ));
+            }
+            return Ok(0);
+        }
+        Err(CaptureError::PktMonFailed {
+            operation: "PacketMonitorEnumDataSources(retries)",
+            code: capacity as u32,
+        })
+    }
 }
 
 unsafe extern "system" fn realtime_event_callback(
-    _context: *mut c_void,
-    _event_info: *const c_void,
-    _event_kind: u32,
+    context: *mut c_void,
+    event_info: *const c_void,
+    event_kind: u32,
 ) {
+    if context.is_null() {
+        return;
+    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let sink = &*(context as *const SinkState);
+        match event_kind {
+            STREAM_EVENT_STARTED => {}
+            STREAM_EVENT_STOPPED | STREAM_EVENT_FATAL_ERROR => {
+                // Ignore the normal Stopped callback triggered by our own shutdown.
+                if sink.counters.stopped.load(Ordering::Acquire) {
+                    return;
+                }
+                let (is_fatal, reason) = if !event_info.is_null() {
+                    let info =
+                        ptr::read_unaligned(event_info as *const PacketMonitorStreamStopInfoOut);
+                    (
+                        event_kind == STREAM_EVENT_FATAL_ERROR || info.is_fatal_error != 0,
+                        info.reason,
+                    )
+                } else {
+                    (event_kind == STREAM_EVENT_FATAL_ERROR, 0)
+                };
+                if is_fatal {
+                    sink.counters.stream_fatal.store(true, Ordering::Release);
+                }
+                if reason != 0 {
+                    sink.counters
+                        .stream_error_code
+                        .store(reason, Ordering::Release);
+                } else if is_fatal {
+                    sink.counters
+                        .stream_error_code
+                        .compare_exchange(0, u32::MAX, Ordering::AcqRel, Ordering::Acquire)
+                        .ok();
+                }
+            }
+            STREAM_EVENT_PROCESS_INFO if !event_info.is_null() => {
+                let info =
+                    ptr::read_unaligned(event_info as *const PacketMonitorStreamProcessInfoOut);
+                let _ = info.packet_length;
+                if info.is_warning != 0 {
+                    sink.counters
+                        .stream_warnings
+                        .fetch_add(1, Ordering::Relaxed);
+                } else if info.reason != 0 {
+                    sink.counters
+                        .stream_error_code
+                        .compare_exchange(0, info.reason, Ordering::AcqRel, Ordering::Acquire)
+                        .ok();
+                }
+            }
+            _ => {}
+        }
+    }));
 }
 
 unsafe extern "system" fn realtime_data_callback(
@@ -492,6 +770,13 @@ unsafe extern "system" fn realtime_data_callback(
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let sink = &*(context as *const SinkState);
         let descriptor = &*data;
+        let missed = (descriptor.missed_packet_write_count as u64)
+            .saturating_add(descriptor.missed_packet_read_count as u64);
+        if missed > 0 {
+            sink.counters
+                .missed_packets
+                .fetch_add(missed, Ordering::Relaxed);
+        }
         if descriptor.data.is_null() || descriptor.packet_length == 0 {
             return;
         }
@@ -509,6 +794,10 @@ unsafe extern "system" fn realtime_data_callback(
         let metadata = ptr::read_unaligned(
             base.add(descriptor.metadata_offset as usize) as *const PacketMonitorStreamMetadata
         );
+        if metadata.drop_reason != 0 {
+            sink.counters.dropped_events.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         let payload = std::slice::from_raw_parts(base.add(pkt_start), pkt_len);
         sink.deliver(
             metadata.packet_type,
@@ -559,13 +848,76 @@ impl RealtimeSession {
             return Err(classify_hresult("PacketMonitorCreateLiveSession", hr));
         }
 
+        // Attach network interface data sources before activating the session;
+        // on Windows 11 24H2+/26H2 a live session with zero attached sources
+        // succeeds on SetSessionActive(1) yet delivers zero packets.
+        let mut attached_sources = match api.attach_data_sources(
+            handle,
+            session,
+            PACKETMONITOR_DATA_SOURCE_KIND_NETWORK_INTERFACE,
+        ) {
+            Ok(count) => count,
+            Err(error) => {
+                unsafe {
+                    (api.close_session_handle)(session);
+                    (api.uninitialize)(handle);
+                }
+                return Err(error);
+            }
+        };
+        if attached_sources == 0 {
+            attached_sources = match api.attach_data_sources(
+                handle,
+                session,
+                PACKETMONITOR_DATA_SOURCE_KIND_ALL,
+            ) {
+                Ok(count) => count,
+                Err(error) => {
+                    unsafe {
+                        (api.close_session_handle)(session);
+                        (api.uninitialize)(handle);
+                    }
+                    return Err(error);
+                }
+            };
+        }
+        if attached_sources == 0 {
+            unsafe {
+                (api.close_session_handle)(session);
+                (api.uninitialize)(handle);
+            }
+            return Err(CaptureError::PktMonFailed {
+                operation: "PacketMonitorAddSingleDataSourceToSession(no-sources)",
+                code: 0,
+            });
+        }
+        counters
+            .data_source_count
+            .store(attached_sources, Ordering::Release);
+
+        // Add bidirectional UDP constraints (Port1 = source, Port2 = destination);
+        // PktMon ORs multiple constraints on a session.
+        for constraint in [
+            PacketMonitorProtocolConstraint::udp_source_port(port),
+            PacketMonitorProtocolConstraint::udp_destination_port(port),
+        ] {
+            let hr = unsafe { (api.add_capture_constraint)(session, &constraint) };
+            if hr < 0 {
+                unsafe {
+                    (api.close_session_handle)(session);
+                    (api.uninitialize)(handle);
+                }
+                return Err(classify_hresult("PacketMonitorAddCaptureConstraint", hr));
+            }
+        }
+
         let sink_ptr = Box::into_raw(Box::new(SinkState::new(counters, sender)));
         let config = PacketMonitorRealTimeStreamConfiguration {
             user_context: sink_ptr as *mut c_void,
             event_callback: realtime_event_callback,
             data_callback: realtime_data_callback,
-            buffer_size_multiplier: 16,
-            truncation_size: 9000,
+            buffer_size_multiplier: PACKETMONITOR_BUFFER_SIZE_MULTIPLIER,
+            truncation_size: PACKETMONITOR_TRUNCATION_SIZE,
         };
 
         let mut stream: PmStream = ptr::null_mut();
@@ -588,18 +940,6 @@ impl RealtimeSession {
                 drop(Box::from_raw(sink_ptr));
             }
             return Err(classify_hresult("PacketMonitorAttachOutputToSession", hr));
-        }
-
-        let constraint = PacketMonitorProtocolConstraint::udp_port(port);
-        let hr = unsafe { (api.add_capture_constraint)(session, &constraint) };
-        if hr < 0 {
-            unsafe {
-                (api.close_realtime_stream)(stream);
-                (api.close_session_handle)(session);
-                (api.uninitialize)(handle);
-                drop(Box::from_raw(sink_ptr));
-            }
-            return Err(classify_hresult("PacketMonitorAddCaptureConstraint", hr));
         }
 
         let hr = unsafe { (api.set_session_active)(session, 1) };
@@ -631,6 +971,10 @@ impl RealtimeSession {
         }
         self.closed = true;
         unsafe {
+            if !self.sink_ptr.is_null() {
+                let sink = &*self.sink_ptr;
+                sink.counters.stopped.store(true, Ordering::Release);
+            }
             if self.active && !self.session.is_null() {
                 let _ = (self.api.set_session_active)(self.session, 0);
                 self.active = false;
@@ -972,7 +1316,10 @@ unsafe extern "system" fn etw_event_record_callback(event_record: *mut EVENT_REC
         let packet_type = packet_type as u16;
         if !matches!(
             packet_type,
-            PKTMON_PAYLOAD_ETHERNET | PKTMON_PAYLOAD_IP | PKTMON_PAYLOAD_UNKNOWN
+            PKTMON_PAYLOAD_ETHERNET
+                | PKTMON_PAYLOAD_WIFI
+                | PKTMON_PAYLOAD_IP
+                | PKTMON_PAYLOAD_UNKNOWN
         ) {
             return;
         }
@@ -1280,6 +1627,7 @@ impl BackendSession {
 }
 
 struct Inner {
+    sub_backend: &'static str,
     counters: Arc<SharedCounters>,
     session: Mutex<Option<BackendSession>>,
     receiver: Mutex<mpsc::Receiver<Packet>>,
@@ -1318,43 +1666,42 @@ impl Capture {
             return Err(CaptureError::DllMissing);
         }
 
-        // If `PktmonGetStatus` is available, check for an already-active
-        // session up front before attempting either backend so we never
-        // interfere with an existing capture on the machine.
-        if let Some(get_status) =
-            unsafe { load_symbol::<LegacyGetStatusFn>(module, "PktmonGetStatus") }
-        {
-            let mut status: LegacyStatusBuf = [0u8; 0x103C];
-            let code = unsafe { get_status(&mut status) };
-            if code != NO_ERROR {
-                unsafe { FreeLibrary(module) };
-                return Err(classify_win32_error("PktmonGetStatus", code));
-            }
-            if status[0] != 0 {
-                unsafe { FreeLibrary(module) };
-                return Err(CaptureError::SessionBusy(
-                    "another PktMon session is already active".to_string(),
-                ));
-            }
-        }
-
         let counters = Arc::new(SharedCounters {
             port,
             stopped: AtomicBool::new(false),
             packets: AtomicU64::new(0),
             skipped: AtomicU64::new(0),
+            dropped_events: AtomicU64::new(0),
+            missed_packets: AtomicU64::new(0),
             direction_conflicts: AtomicU64::new(0),
+            stream_warnings: AtomicU64::new(0),
+            stream_error_code: AtomicU32::new(0),
+            stream_fatal: AtomicBool::new(false),
+            data_source_count: AtomicUsize::new(0),
         });
         let (sender, receiver) = mpsc::channel();
 
-        let backend = if let Some(rt_api) = unsafe { RealtimeApi::try_load(module) } {
+        // Try Windows 11+ multisession RealTime API directly without checking
+        // legacy `PktmonGetStatus`, because multisession coexists with Defender
+        // or other active PktMon sessions. Only the legacy ETW fallback checks
+        // `PktmonGetStatus` to avoid preempting an active global session.
+        let (sub_backend, backend) = if let Some(rt_api) = unsafe { RealtimeApi::try_load(module) }
+        {
             match RealtimeSession::open(module, rt_api, Arc::clone(&counters), sender.clone()) {
-                Ok(session) => BackendSession::Realtime(session),
+                Ok(session) => ("pktmon-realtime", BackendSession::Realtime(session)),
                 Err(rt_error) if should_fallback_from_realtime_error(&rt_error) => {
+                    counters.data_source_count.store(0, Ordering::Release);
                     match unsafe { LegacyApi::load(module) }.and_then(|legacy_api| {
                         LegacyEtwSession::open(module, legacy_api, Arc::clone(&counters), sender)
                     }) {
-                        Ok(session) => BackendSession::Legacy(session),
+                        Ok(session) => ("pktmon-etw", BackendSession::Legacy(session)),
+                        Err(
+                            legacy_err @ (CaptureError::PermissionDenied { .. }
+                            | CaptureError::SessionBusy(_)),
+                        ) => {
+                            unsafe { FreeLibrary(module) };
+                            return Err(legacy_err);
+                        }
                         Err(_) => {
                             unsafe { FreeLibrary(module) };
                             return Err(rt_error);
@@ -1375,7 +1722,7 @@ impl Capture {
                 }
             };
             match LegacyEtwSession::open(module, legacy_api, Arc::clone(&counters), sender) {
-                Ok(session) => BackendSession::Legacy(session),
+                Ok(session) => ("pktmon-etw", BackendSession::Legacy(session)),
                 Err(error) => {
                     unsafe { FreeLibrary(module) };
                     return Err(error);
@@ -1385,6 +1732,7 @@ impl Capture {
 
         Ok(Self {
             inner: Arc::new(Inner {
+                sub_backend,
                 counters,
                 session: Mutex::new(Some(backend)),
                 receiver: Mutex::new(receiver),
@@ -1468,6 +1816,39 @@ impl Capture {
             .direction_conflicts
             .load(Ordering::Relaxed)
     }
+
+    /// Compact runtime diagnostic summary for startup and timeout logs.
+    pub fn diagnostics_summary(&self) -> Option<String> {
+        let c = &self.inner.counters;
+        let sources = c.data_source_count.load(Ordering::Acquire);
+        let skipped = c.skipped.load(Ordering::Relaxed);
+        let dropped = c.dropped_events.load(Ordering::Relaxed);
+        let missed = c.missed_packets.load(Ordering::Relaxed);
+        let warnings = c.stream_warnings.load(Ordering::Relaxed);
+        let stream_err = c.stream_error_code.load(Ordering::Acquire);
+        let fatal = c.stream_fatal.load(Ordering::Acquire);
+
+        let mut parts = vec![self.inner.sub_backend.to_string()];
+        if self.inner.sub_backend == "pktmon-realtime" {
+            parts.push(format!("sources={sources}"));
+        }
+        if skipped > 0 {
+            parts.push(format!("skipped={skipped}"));
+        }
+        if dropped > 0 {
+            parts.push(format!("dropped={dropped}"));
+        }
+        if missed > 0 {
+            parts.push(format!("missed={missed}"));
+        }
+        if warnings > 0 {
+            parts.push(format!("warnings={warnings}"));
+        }
+        if fatal || stream_err != 0 {
+            parts.push(format!("streamErr=0x{stream_err:08X} fatal={fatal}"));
+        }
+        Some(parts.join(", "))
+    }
 }
 
 #[cfg(test)]
@@ -1536,9 +1917,118 @@ mod tests {
         assert_eq!(offset_of!(PacketMonitorProtocolConstraint, ip_1), 152);
         assert_eq!(offset_of!(PacketMonitorProtocolConstraint, ip_2), 168);
         assert_eq!(offset_of!(PacketMonitorProtocolConstraint, port_1), 186);
+        assert_eq!(offset_of!(PacketMonitorProtocolConstraint, port_2), 188);
         assert_eq!(offset_of!(PacketMonitorProtocolConstraint, encap_type), 192);
         assert_eq!(offset_of!(PacketMonitorProtocolConstraint, packets), 200);
         assert_eq!(offset_of!(PacketMonitorProtocolConstraint, bytes), 208);
+
+        assert_eq!(offset_of!(PacketMonitorDataSourceList, num_data_sources), 0);
+        assert_eq!(
+            offset_of!(PacketMonitorDataSourceList, data_sources),
+            size_of::<*const c_void>()
+        );
+        assert_eq!(
+            size_of::<PacketMonitorDataSourceList>(),
+            size_of::<*const c_void>() * 2
+        );
+        assert_eq!(
+            offset_of!(PacketMonitorStreamStopInfoOut, is_fatal_error),
+            0
+        );
+        assert_eq!(offset_of!(PacketMonitorStreamStopInfoOut, reason), 4);
+        assert_eq!(offset_of!(PacketMonitorStreamProcessInfoOut, is_warning), 0);
+        assert_eq!(offset_of!(PacketMonitorStreamProcessInfoOut, reason), 4);
+        assert_eq!(
+            offset_of!(PacketMonitorStreamProcessInfoOut, packet_length),
+            8
+        );
+        assert!((1..=10).contains(&PACKETMONITOR_BUFFER_SIZE_MULTIPLIER));
+    }
+
+    #[test]
+    fn realtime_udp_constraints_cover_both_source_and_destination_ports() {
+        let src = PacketMonitorProtocolConstraint::udp_source_port(GAME_PORT);
+        assert_eq!(src.is_present, (1u32 << 5) | (1u32 << 11));
+        assert_eq!(src.transport_protocol, IPPROTO_UDP);
+        assert_eq!(src.port_1, GAME_PORT);
+        assert_eq!(src.port_2, 0);
+
+        let dst = PacketMonitorProtocolConstraint::udp_destination_port(GAME_PORT);
+        assert_eq!(dst.is_present, (1u32 << 5) | (1u32 << 12));
+        assert_eq!(dst.transport_protocol, IPPROTO_UDP);
+        assert_eq!(dst.port_1, 0);
+        assert_eq!(dst.port_2, GAME_PORT);
+    }
+
+    #[test]
+    fn data_source_list_extracts_valid_pointers_and_rejects_out_of_bounds_count() {
+        let dummy_a = 0x1000usize as *const c_void;
+        let dummy_b = 0x2000usize as *const c_void;
+        let mut buf = vec![0u64; 4];
+        buf[0] = 3; // num_data_sources = 3 (including one null pointer)
+        buf[1] = dummy_a as u64;
+        buf[2] = 0; // null skipped
+        buf[3] = dummy_b as u64;
+        let ptrs = extract_data_source_pointers(&buf, std::mem::size_of_val(buf.as_slice()))
+            .expect("valid list");
+        assert_eq!(ptrs, vec![dummy_a, dummy_b]);
+
+        // Claiming more entries than the buffer can hold must fail safely.
+        buf[0] = 10;
+        assert!(matches!(
+            extract_data_source_pointers(&buf, std::mem::size_of_val(buf.as_slice())),
+            Err(CaptureError::PktMonFailed {
+                operation: "PacketMonitorEnumDataSources(bounds)",
+                code: 10
+            })
+        ));
+    }
+
+    #[test]
+    fn decodes_wifi_80211_qos_and_snap_udp_frames() {
+        let ip = ipv4_udp(54321, GAME_PORT, b"wifi-client-hello");
+        // Plain 24-byte unencrypted 802.11 Data frame + 8-byte LLC/SNAP.
+        let mut wifi_plain = vec![0u8; 24];
+        wifi_plain[0..2].copy_from_slice(&0x0008u16.to_le_bytes());
+        wifi_plain.extend_from_slice(&[0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00, 0x08, 0x00]);
+        wifi_plain.extend_from_slice(&ip);
+        let (pkt, _) = decode_pktmon_payload(
+            PKTMON_PAYLOAD_WIFI,
+            &wifi_plain,
+            GAME_PORT,
+            Some(PKTMON_DIR_TX),
+        )
+        .expect("plain 802.11 wifi");
+        assert_eq!(pkt.direction, Direction::Outgoing);
+        assert_eq!(pkt.data, b"wifi-client-hello");
+
+        // 26-byte QoS Data frame with 2-byte NDIS 4-byte alignment padding before LLC/SNAP.
+        let mut wifi_qos_padded = vec![0u8; 28];
+        wifi_qos_padded[0..2].copy_from_slice(&0x0088u16.to_le_bytes());
+        wifi_qos_padded.extend_from_slice(&[0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00, 0x08, 0x00]);
+        wifi_qos_padded.extend_from_slice(&ip);
+        let (pkt, _) = decode_pktmon_payload(
+            PKTMON_PAYLOAD_WIFI,
+            &wifi_qos_padded,
+            GAME_PORT,
+            Some(PKTMON_DIR_TX),
+        )
+        .expect("padded QoS 802.11 wifi");
+        assert_eq!(pkt.data, b"wifi-client-hello");
+
+        // Ethernet-emulated frame tagged as WiFi still decodes via fallback.
+        let eth = ethernet_frame(0x0800, &ip);
+        let (pkt, _) =
+            decode_pktmon_payload(PKTMON_PAYLOAD_WIFI, &eth, GAME_PORT, Some(PKTMON_DIR_TX))
+                .expect("ethernet fallback on wifi tag");
+        assert_eq!(pkt.data, b"wifi-client-hello");
+
+        // Encrypted 802.11 frame (Protected bit 14) is rejected.
+        let mut wifi_encrypted = wifi_plain.clone();
+        wifi_encrypted[0..2].copy_from_slice(&0x4008u16.to_le_bytes());
+        assert!(
+            decode_pktmon_payload(PKTMON_PAYLOAD_WIFI, &wifi_encrypted, GAME_PORT, None).is_none()
+        );
     }
 
     #[test]
@@ -1626,5 +2116,118 @@ mod tests {
                 code: 0x8000_4005,
             }
         ));
+    }
+
+    #[test]
+    fn realtime_callbacks_filter_dropped_packets_and_record_stream_events() {
+        let counters = Arc::new(SharedCounters {
+            port: GAME_PORT,
+            stopped: AtomicBool::new(false),
+            packets: AtomicU64::new(0),
+            skipped: AtomicU64::new(0),
+            dropped_events: AtomicU64::new(0),
+            missed_packets: AtomicU64::new(0),
+            direction_conflicts: AtomicU64::new(0),
+            stream_warnings: AtomicU64::new(0),
+            stream_error_code: AtomicU32::new(0),
+            stream_fatal: AtomicBool::new(false),
+            data_source_count: AtomicUsize::new(2),
+        });
+        let (tx, rx) = mpsc::channel();
+        let sink = Box::new(SinkState::new(Arc::clone(&counters), tx));
+        let ctx = (&*sink as *const SinkState) as *mut c_void;
+
+        // Build a descriptor buffer: [PacketMonitorStreamMetadata | Ethernet UDP frame].
+        let ip = ipv4_udp(GAME_PORT, 54321, b"hello-rt");
+        let eth = ethernet_frame(0x0800, &ip);
+        let mut raw = vec![0u8; size_of::<PacketMonitorStreamMetadata>() + eth.len()];
+        let mut meta = PacketMonitorStreamMetadata {
+            pkt_group_id: 42,
+            pkt_count: 1,
+            appearance_count: 1,
+            direction_name: PKTMON_DIR_RX,
+            packet_type: PKTMON_PAYLOAD_ETHERNET,
+            component_id: 7,
+            edge_id: 1,
+            reserved: 0,
+            drop_reason: 8, // PktMonDrop_Filtered -> must be dropped, not delivered
+            drop_location: 0,
+            processor: 0,
+            timestamp: 0,
+        };
+        unsafe {
+            ptr::write_unaligned(raw.as_mut_ptr() as *mut PacketMonitorStreamMetadata, meta);
+        }
+        raw[size_of::<PacketMonitorStreamMetadata>()..].copy_from_slice(&eth);
+
+        let desc = PacketMonitorStreamDataDescriptor {
+            data: raw.as_ptr() as *const c_void,
+            data_size: raw.len() as u32,
+            metadata_offset: 0,
+            packet_offset: size_of::<PacketMonitorStreamMetadata>() as u32,
+            packet_length: eth.len() as u32,
+            missed_packet_write_count: 2,
+            missed_packet_read_count: 1,
+        };
+        unsafe { realtime_data_callback(ctx, &desc) };
+        assert_eq!(counters.dropped_events.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.missed_packets.load(Ordering::Relaxed), 3);
+        assert!(rx.try_recv().is_err());
+
+        // Now deliver a non-dropped packet.
+        meta.drop_reason = 0;
+        unsafe {
+            ptr::write_unaligned(raw.as_mut_ptr() as *mut PacketMonitorStreamMetadata, meta);
+            realtime_data_callback(ctx, &desc);
+        }
+        let delivered = rx.try_recv().expect("non-dropped packet delivered");
+        assert_eq!(delivered.direction, Direction::Incoming);
+        assert_eq!(delivered.data, b"hello-rt");
+        assert_eq!(counters.packets.load(Ordering::Relaxed), 1);
+
+        // Warning process info increments warning counter.
+        let warn_info = PacketMonitorStreamProcessInfoOut {
+            is_warning: 1,
+            reason: 122,
+            packet_length: 9500,
+        };
+        unsafe {
+            realtime_event_callback(
+                ctx,
+                (&warn_info as *const PacketMonitorStreamProcessInfoOut) as *const c_void,
+                STREAM_EVENT_PROCESS_INFO,
+            );
+        }
+        assert_eq!(counters.stream_warnings.load(Ordering::Relaxed), 1);
+
+        // Fatal stop event while active records error code & fatal flag.
+        let stop_info = PacketMonitorStreamStopInfoOut {
+            is_fatal_error: 1,
+            reason: 13,
+        };
+        unsafe {
+            realtime_event_callback(
+                ctx,
+                (&stop_info as *const PacketMonitorStreamStopInfoOut) as *const c_void,
+                STREAM_EVENT_FATAL_ERROR,
+            );
+        }
+        assert!(counters.stream_fatal.load(Ordering::Acquire));
+        assert_eq!(counters.stream_error_code.load(Ordering::Acquire), 13);
+
+        // Once stopped is set, normal Stopped events are ignored.
+        counters.stopped.store(true, Ordering::Release);
+        let normal_stop = PacketMonitorStreamStopInfoOut {
+            is_fatal_error: 0,
+            reason: 99,
+        };
+        unsafe {
+            realtime_event_callback(
+                ctx,
+                (&normal_stop as *const PacketMonitorStreamStopInfoOut) as *const c_void,
+                STREAM_EVENT_STOPPED,
+            );
+        }
+        assert_eq!(counters.stream_error_code.load(Ordering::Acquire), 13);
     }
 }

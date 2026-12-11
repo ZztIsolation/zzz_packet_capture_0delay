@@ -592,11 +592,18 @@ pub fn run(options: BridgeOptions) -> ExitCode {
     }
 
     let waiting_login_at = Instant::now();
-    publisher.emit(
-        "waiting_login",
-        None,
-        format!("Listening for UDP port {} login traffic", options.port),
-    );
+    let initial_detail = match source_guard
+        .capture
+        .as_ref()
+        .and_then(Capture::diagnostics_summary)
+    {
+        Some(diag) => format!(
+            "Listening for UDP port {} login traffic ({diag})",
+            options.port
+        ),
+        None => format!("Listening for UDP port {} login traffic", options.port),
+    };
+    publisher.emit("waiting_login", None, initial_detail);
 
     let mut scanner: Option<Scanner<'_>> = None;
     let mut pending = Dump::new();
@@ -941,15 +948,23 @@ pub fn run(options: BridgeOptions) -> ExitCode {
             }
 
             if first_disc_at.is_none() && waiting_login_at.elapsed() >= timings.login_timeout {
+                let capture_diag = source_guard
+                    .capture
+                    .as_ref()
+                    .and_then(Capture::diagnostics_summary);
                 source_guard.stop_and_join();
                 let (error_code, detail) = if publisher.status.packet_count == 0 {
-                    (
-                        "CAPTURE_TIMEOUT",
-                        format!(
+                    let detail = match capture_diag {
+                        Some(diag) => format!(
+                            "Timed out after {}s with no game traffic detected ({diag})",
+                            timings.login_timeout.as_secs()
+                        ),
+                        None => format!(
                             "Timed out after {}s with no game traffic detected",
                             timings.login_timeout.as_secs()
                         ),
-                    )
+                    };
+                    ("CAPTURE_TIMEOUT", detail)
                 } else if !saw_fresh_session && in_town_session {
                     (
                         "IN_TOWN_TIMEOUT",
