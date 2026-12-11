@@ -52,7 +52,7 @@ const FRESH_SESSION_MAX_START_SN: u32 = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum KcpPacketKind {
-    Handshake,
+    Handshake { conv_le: Option<u32>, conv_be: Option<u32> },
     Disconnect,
     FreshSegment { conv: u32 },
     MidSessionSegment { conv: u32 },
@@ -60,13 +60,24 @@ enum KcpPacketKind {
 }
 
 /// Inspects the unencrypted UDP/KCP header to distinguish a fresh login session
-/// (`Handshake` or `sn <= 5 && una == 0`) from an already-established in-town
-/// session (`sn > 5 || una > 0`). Works independent of game patch/XOR keys.
+/// (`Handshake` or `sn <= 5 && una <= 1`) from an already-established in-town
+/// session (`sn > 5 || una > 1`). Works independent of game patch/XOR keys.
 fn classify_kcp_packet(data: &[u8]) -> KcpPacketKind {
     if data.len() == 20 {
         let head = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
         return match head {
-            0x0000_00ff | 0x0000_0145 => KcpPacketKind::Handshake,
+            0x0000_00ff => KcpPacketKind::Handshake {
+                conv_le: None,
+                conv_be: None,
+            },
+            0x0000_0145 => {
+                let le = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
+                let be = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
+                KcpPacketKind::Handshake {
+                    conv_le: (le != 0).then_some(le),
+                    conv_be: (be != 0 && be != le).then_some(be),
+                }
+            }
             0x0000_0194 => KcpPacketKind::Disconnect,
             _ => KcpPacketKind::Other,
         };
@@ -76,7 +87,9 @@ fn classify_kcp_packet(data: &[u8]) -> KcpPacketKind {
             let payload_ok = (header.len as usize) <= data.len() - SEGMENT_HEADER_SIZE;
             let cmd_ok = matches!(header.cmd, CMD_PUSH | CMD_ACK | CMD_WASK | CMD_WINS);
             if payload_ok && cmd_ok {
-                if header.sn <= FRESH_SESSION_MAX_START_SN && header.una == 0 {
+                // Server's initial sn=0 reply (`PlayerGetTokenScRsp`) may carry una=1
+                // acknowledging client sn=0, so accept una <= 1 as fresh.
+                if header.sn <= FRESH_SESSION_MAX_START_SN && header.una <= 1 {
                     return KcpPacketKind::FreshSegment { conv: header.conv };
                 }
                 return KcpPacketKind::MidSessionSegment { conv: header.conv };
@@ -182,6 +195,26 @@ struct CaptureIntegrity {
     missing_categories: Vec<&'static str>,
 }
 
+fn inventory_extract_footprint(extract: &zzz_scan::ExtractSummary) -> [u64; 15] {
+    [
+        extract.sync_upserts,
+        extract.sync_removals,
+        extract.dismantle_removals,
+        extract.disc_loads,
+        extract.weapon_loads,
+        extract.avatar_loads,
+        extract.discs_added,
+        extract.discs_updated,
+        extract.discs_removed,
+        extract.engines_added,
+        extract.engines_updated,
+        extract.engines_removed,
+        extract.agents_added,
+        extract.agents_updated,
+        extract.agents_removed,
+    ]
+}
+
 fn evaluate_capture_integrity(
     scanner: &Scanner<'_>,
     missed_packets: u64,
@@ -192,13 +225,13 @@ fn evaluate_capture_integrity(
     let kcp = scanner.kcp_stats();
 
     let mut missing_categories = Vec::new();
-    if extract.disc_loads == 0 && inv.discs.is_empty() {
+    if extract.disc_loads == 0 {
         missing_categories.push("driveDiscs");
     }
-    if extract.weapon_loads == 0 && inv.engines.is_empty() {
+    if extract.weapon_loads == 0 {
         missing_categories.push("wEngines");
     }
-    if extract.avatar_loads == 0 && inv.agents.is_empty() {
+    if extract.avatar_loads == 0 {
         missing_categories.push("agents");
     }
 
@@ -209,7 +242,8 @@ fn evaluate_capture_integrity(
         && extract.weapon_loads > 0
         && extract.avatar_loads > 0;
 
-    let complete = !settled_by_timeout
+    let complete = all_three_loaded
+        && !settled_by_timeout
         && missing_categories.is_empty()
         && missed_packets == 0
         && kcp.gaps_skipped == 0
@@ -393,6 +427,24 @@ fn is_cancelled(task_dir: &Path) -> bool {
     task_dir.join(CANCEL_FILE_NAME).exists()
 }
 
+fn is_retryable_rename_error(error: &io::Error) -> bool {
+    if matches!(
+        error.kind(),
+        io::ErrorKind::PermissionDenied | io::ErrorKind::AlreadyExists
+    ) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        // ERROR_ACCESS_DENIED (5), ERROR_SHARING_VIOLATION (32), ERROR_LOCK_VIOLATION (33)
+        matches!(error.raw_os_error(), Some(5) | Some(32) | Some(33))
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 fn write_atomically_synced(tmp: &Path, target: &Path, bytes: &[u8]) -> io::Result<()> {
     {
         let mut file = File::create(tmp)?;
@@ -400,18 +452,12 @@ fn write_atomically_synced(tmp: &Path, target: &Path, bytes: &[u8]) -> io::Resul
         file.sync_all()?;
     }
     let mut last_err = None;
-    for attempt in 0..5 {
+    for attempt in 0..10 {
         match fs::rename(tmp, target) {
             Ok(()) => return Ok(()),
-            Err(error)
-                if attempt < 4
-                    && matches!(
-                        error.kind(),
-                        io::ErrorKind::PermissionDenied | io::ErrorKind::AlreadyExists
-                    ) =>
-            {
+            Err(error) if attempt < 9 && is_retryable_rename_error(&error) => {
                 last_err = Some(error);
-                thread::sleep(Duration::from_millis(10));
+                thread::sleep(Duration::from_millis(15));
             }
             Err(error) => {
                 let _ = fs::remove_file(tmp);
@@ -532,13 +578,17 @@ struct LiveSourceGuard {
 }
 
 impl LiveSourceGuard {
-    fn stop_and_join(&mut self) {
-        if let Some(capture) = self.capture.take() {
-            capture.stop();
+    /// Stops capture, joins the reader thread, and returns the final post-teardown
+    /// missed-packet count (including any ETW lost-event counters flushed on stop).
+    fn stop_and_join(&mut self) -> u64 {
+        let capture = self.capture.take();
+        if let Some(ref cap) = capture {
+            cap.stop();
         }
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
         }
+        capture.as_ref().map(Capture::missed_packets).unwrap_or(0)
     }
 }
 
@@ -708,8 +758,11 @@ pub fn run(options: BridgeOptions) -> ExitCode {
     publisher.emit("waiting_login", None, initial_detail);
 
     let mut scanner: Option<Scanner<'_>> = None;
+    let mut active_seed: Option<u64> = None;
+    let mut active_conv: Option<u32> = None;
     let mut pending = Dump::new();
     let mut seen_fresh_convs: HashSet<u32> = HashSet::new();
+    let mut stale_convs: HashSet<u32> = HashSet::new();
     let mut saw_fresh_session = false;
     let mut in_town_session = false;
     let mut entered_capturing = false;
@@ -725,16 +778,32 @@ pub fn run(options: BridgeOptions) -> ExitCode {
     let recv_step = timings.poll_interval.min(Duration::from_millis(50));
 
     let finalize_once = |publisher: &mut StatusPublisher,
-                         scanner: &Scanner<'_>,
+                         scanner: &mut Scanner<'_>,
                          source_guard: &mut LiveSourceGuard,
+                         rx: &mpsc::Receiver<PacketSourceMsg>,
+                         stale_convs: &HashSet<u32>,
                          settled_by_timeout: bool|
      -> ExitCode {
-        let missed_packets = source_guard
-            .capture
-            .as_ref()
-            .map(Capture::missed_packets)
-            .unwrap_or(0);
-        source_guard.stop_and_join();
+        let missed_packets = source_guard.stop_and_join();
+        // Drain any trailing packets already queued in `rx` before exporting.
+        while let Ok(msg) = rx.try_recv() {
+            if let PacketSourceMsg::Packet(packet) = msg {
+                publisher.status.packet_count += 1;
+                if let KcpPacketKind::MidSessionSegment { conv } = classify_kcp_packet(&packet.data)
+                {
+                    if stale_convs.contains(&conv) {
+                        continue;
+                    }
+                }
+                scanner.feed(&packet.data, packet.direction, packet.timestamp);
+            }
+        }
+        let inv = scanner.inventory();
+        publisher.status.counts = SnapshotCounts {
+            drive_discs: inv.discs.len(),
+            w_engines: inv.engines.len(),
+            agents: inv.agents.len(),
+        };
         let integrity = evaluate_capture_integrity(scanner, missed_packets, settled_by_timeout);
         publisher.status.integrity = Some(integrity.clone());
         let account = publisher.status.region.clone().map(|server| SnapshotAccount {
@@ -799,9 +868,18 @@ pub fn run(options: BridgeOptions) -> ExitCode {
                 publisher.status.packet_count += 1;
 
                 let mut skip_decode = false;
+                let packet_kind = classify_kcp_packet(&packet.data);
                 if scanner.is_none() {
-                    match classify_kcp_packet(&packet.data) {
-                        KcpPacketKind::Handshake => {
+                    match packet_kind {
+                        KcpPacketKind::Handshake { conv_le, conv_be } => {
+                            if let Some(conv) = conv_le {
+                                seen_fresh_convs.insert(conv);
+                                stale_convs.remove(&conv);
+                            }
+                            if let Some(conv) = conv_be {
+                                seen_fresh_convs.insert(conv);
+                                stale_convs.remove(&conv);
+                            }
                             saw_fresh_session = true;
                             if in_town_session {
                                 in_town_session = false;
@@ -818,6 +896,8 @@ pub fn run(options: BridgeOptions) -> ExitCode {
                         }
                         KcpPacketKind::FreshSegment { conv } => {
                             seen_fresh_convs.insert(conv);
+                            stale_convs.remove(&conv);
+                            active_conv = Some(conv);
                             saw_fresh_session = true;
                             if in_town_session {
                                 in_town_session = false;
@@ -830,6 +910,7 @@ pub fn run(options: BridgeOptions) -> ExitCode {
                         }
                         KcpPacketKind::MidSessionSegment { conv } => {
                             if !seen_fresh_convs.contains(&conv) {
+                                stale_convs.insert(conv);
                                 skip_decode = true;
                                 if !in_town_session {
                                     in_town_session = true;
@@ -845,6 +926,75 @@ pub fn run(options: BridgeOptions) -> ExitCode {
                                     last_progress_emit = Instant::now();
                                     last_emitted_packet_count = publisher.status.packet_count;
                                 }
+                            } else if active_conv.is_none() {
+                                active_conv = Some(conv);
+                            }
+                        }
+                        KcpPacketKind::Other => {
+                            if in_town_session {
+                                skip_decode = true;
+                            }
+                        }
+                    }
+                } else {
+                    match packet_kind {
+                        KcpPacketKind::Handshake { conv_le, conv_be } => {
+                            if let Some(conv) = conv_le {
+                                seen_fresh_convs.insert(conv);
+                                stale_convs.remove(&conv);
+                            }
+                            if let Some(conv) = conv_be {
+                                seen_fresh_convs.insert(conv);
+                                stale_convs.remove(&conv);
+                            }
+                            skip_decode = true;
+                        }
+                        KcpPacketKind::Disconnect => {
+                            skip_decode = true;
+                        }
+                        KcpPacketKind::FreshSegment { conv } => {
+                            seen_fresh_convs.insert(conv);
+                            stale_convs.remove(&conv);
+                            if options.mode == BridgeMode::Live
+                                && active_conv.is_some_and(|cur| cur != conv)
+                            {
+                                if let Some(prev) = active_conv {
+                                    stale_convs.insert(prev);
+                                }
+                                active_conv = Some(conv);
+                                if let Some(seed) = active_seed {
+                                    scanner = Some(Scanner::new(
+                                        XorPad::for_region(seed),
+                                        &data.datamine,
+                                        &data.nap,
+                                    ));
+                                }
+                            } else if active_conv.is_none() {
+                                active_conv = Some(conv);
+                            }
+                        }
+                        KcpPacketKind::MidSessionSegment { conv } => {
+                            if stale_convs.contains(&conv) {
+                                skip_decode = true;
+                            } else if options.mode == BridgeMode::Live
+                                && seen_fresh_convs.contains(&conv)
+                                && active_conv.is_some_and(|cur| cur != conv)
+                            {
+                                // Live reconnect where conv_2's initial FreshSegment (una <= 1) was lost
+                                // after Handshake(0x0145) registered conv_2: rotate scanner immediately.
+                                if let Some(prev) = active_conv {
+                                    stale_convs.insert(prev);
+                                }
+                                active_conv = Some(conv);
+                                if let Some(seed) = active_seed {
+                                    scanner = Some(Scanner::new(
+                                        XorPad::for_region(seed),
+                                        &data.datamine,
+                                        &data.nap,
+                                    ));
+                                }
+                            } else if active_conv.is_none() {
+                                active_conv = Some(conv);
                             }
                         }
                         KcpPacketKind::Other => {}
@@ -863,6 +1013,7 @@ pub fn run(options: BridgeOptions) -> ExitCode {
                             Scanner::new(XorPad::for_region(*seed), &data.datamine, &data.nap);
                         active.feed(&packet.data, packet.direction, packet.timestamp);
                         publisher.status.region = Some(label.clone());
+                        active_seed = Some(*seed);
                         inventory_updated = !active.inventory().is_empty();
                         scanner = Some(active);
                     } else {
@@ -881,6 +1032,7 @@ pub fn run(options: BridgeOptions) -> ExitCode {
                                 }
                                 pending = Dump::new();
                                 publisher.status.region = Some(label);
+                                active_seed = Some(seed);
                                 inventory_updated = !active.inventory().is_empty();
                                 scanner = Some(active);
                             } else if pending.len() >= DETECT_LIMIT {
@@ -901,9 +1053,9 @@ pub fn run(options: BridgeOptions) -> ExitCode {
                     let before_discs = active.inventory().discs.len();
                     let before_engines = active.inventory().engines.len();
                     let before_agents = active.inventory().agents.len();
-                    let before_extract = active.extract().clone();
+                    let before_footprint = inventory_extract_footprint(active.extract());
                     active.feed(&packet.data, packet.direction, packet.timestamp);
-                    if active.extract() != &before_extract
+                    if inventory_extract_footprint(active.extract()) != before_footprint
                         || active.inventory().discs.len() != before_discs
                         || active.inventory().engines.len() != before_engines
                         || active.inventory().agents.len() != before_agents
@@ -1000,6 +1152,7 @@ pub fn run(options: BridgeOptions) -> ExitCode {
                         }
                         pending = Dump::new();
                         publisher.status.region = Some(label);
+                        active_seed = Some(seed);
                         let inv = active.inventory();
                         publisher.status.counts = SnapshotCounts {
                             drive_discs: inv.discs.len(),
@@ -1067,37 +1220,71 @@ pub fn run(options: BridgeOptions) -> ExitCode {
 
         // 3. Evaluate `once` completion and login timeout conditions.
         if options.mode == BridgeMode::Once {
-            if let Some(active) = scanner.as_ref() {
-                let inv = active.inventory();
-                let extract = active.extract();
-                let has_discs = !inv.discs.is_empty();
-                let all_three_loaded = has_discs
-                    && !inv.engines.is_empty()
-                    && !inv.agents.is_empty()
-                    && extract.disc_loads > 0
-                    && extract.weapon_loads > 0
-                    && extract.avatar_loads > 0;
+            if let Some(active) = scanner.as_mut() {
+                let (has_discs, all_three_loaded) = {
+                    let inv = active.inventory();
+                    let extract = active.extract();
+                    let has_discs = !inv.discs.is_empty();
+                    let all_three_loaded = has_discs
+                        && !inv.engines.is_empty()
+                        && !inv.agents.is_empty()
+                        && extract.disc_loads > 0
+                        && extract.weapon_loads > 0
+                        && extract.avatar_loads > 0;
+                    (has_discs, all_three_loaded)
+                };
 
                 if is_replay {
                     if dump_finished && has_discs {
-                        return finalize_once(&mut publisher, active, &mut source_guard, false);
+                        return finalize_once(
+                            &mut publisher,
+                            active,
+                            &mut source_guard,
+                            &rx,
+                            &stale_convs,
+                            false,
+                        );
                     }
                 } else if all_three_loaded {
                     let loaded_since = *all_three_loaded_at.get_or_insert_with(Instant::now);
                     let quiet_since = last_inventory_change_at.unwrap_or(loaded_since);
                     // Allow a brief trailing grace window even after all three categories
                     // load so split responses or trailing login syncs are not cut off.
-                    if quiet_since.elapsed() >= timings.once_complete_grace
-                        || loaded_since.elapsed() >= timings.once_settle_window
-                    {
-                        return finalize_once(&mut publisher, active, &mut source_guard, false);
+                    // If updates are still arriving when the hard settle window expires,
+                    // flag `settled_by_timeout = true` so destructive overwrite is blocked.
+                    if quiet_since.elapsed() >= timings.once_complete_grace {
+                        return finalize_once(
+                            &mut publisher,
+                            active,
+                            &mut source_guard,
+                            &rx,
+                            &stale_convs,
+                            false,
+                        );
+                    }
+                    if loaded_since.elapsed() >= timings.once_settle_window {
+                        return finalize_once(
+                            &mut publisher,
+                            active,
+                            &mut source_guard,
+                            &rx,
+                            &stale_convs,
+                            true,
+                        );
                     }
                 } else if let Some(first_disc) = first_disc_at {
                     let quiet_since = last_inventory_change_at.unwrap_or(first_disc);
                     if quiet_since.elapsed() >= timings.once_settle_window
                         || first_disc.elapsed() >= timings.once_settle_window * 2
                     {
-                        return finalize_once(&mut publisher, active, &mut source_guard, true);
+                        return finalize_once(
+                            &mut publisher,
+                            active,
+                            &mut source_guard,
+                            &rx,
+                            &stale_convs,
+                            true,
+                        );
                     }
                 }
             }
@@ -1194,7 +1381,24 @@ mod tests {
     fn classify_kcp_packet_distinguishes_handshake_fresh_and_mid_session() {
         let mut syn = [0u8; 20];
         syn[0..4].copy_from_slice(&0x0000_00ffu32.to_be_bytes());
-        assert_eq!(classify_kcp_packet(&syn), KcpPacketKind::Handshake);
+        assert_eq!(
+            classify_kcp_packet(&syn),
+            KcpPacketKind::Handshake {
+                conv_le: None,
+                conv_be: None
+            }
+        );
+
+        let mut syn_ack = [0u8; 20];
+        syn_ack[0..4].copy_from_slice(&0x0000_0145u32.to_be_bytes());
+        syn_ack[4..8].copy_from_slice(&0x1122_3344u32.to_le_bytes());
+        assert_eq!(
+            classify_kcp_packet(&syn_ack),
+            KcpPacketKind::Handshake {
+                conv_le: Some(0x1122_3344),
+                conv_be: Some(0x4433_2211),
+            }
+        );
 
         let mut fin = [0u8; 20];
         fin[0..4].copy_from_slice(&0x0000_0194u32.to_be_bytes());
@@ -1218,6 +1422,16 @@ mod tests {
             KcpPacketKind::FreshSegment { conv: 0x1122_3344 }
         );
 
+        // Server sn=0 response acknowledging client sn=0 carries una=1.
+        let mut server_reply = fresh;
+        server_reply.una = 1;
+        let mut server_reply_bytes = server_reply.encode().to_vec();
+        server_reply_bytes.extend_from_slice(&[1, 2, 3, 4]);
+        assert_eq!(
+            classify_kcp_packet(&server_reply_bytes),
+            KcpPacketKind::FreshSegment { conv: 0x1122_3344 }
+        );
+
         let mid = SegmentHeader {
             conv: 0x5566_7788,
             token: 1,
@@ -1235,6 +1449,23 @@ mod tests {
         );
 
         assert_eq!(classify_kcp_packet(&[1, 2, 3, 4]), KcpPacketKind::Other);
+    }
+
+    #[test]
+    fn inventory_extract_footprint_ignores_noop_player_syncs() {
+        let mut a = zzz_scan::ExtractSummary::default();
+        let b = a.clone();
+        a.player_syncs += 5;
+        a.dismantles += 1;
+        assert_eq!(
+            inventory_extract_footprint(&a),
+            inventory_extract_footprint(&b)
+        );
+        a.sync_upserts += 1;
+        assert_ne!(
+            inventory_extract_footprint(&a),
+            inventory_extract_footprint(&b)
+        );
     }
 
     #[test]
@@ -1350,5 +1581,20 @@ mod tests {
         let with_timeout = evaluate_capture_integrity(&full_scanner, 0, true);
         assert!(!with_timeout.complete);
         assert!(with_timeout.settled_by_timeout);
+    }
+
+    #[test]
+    fn retryable_rename_error_detects_permission_and_windows_sharing_violations() {
+        assert!(is_retryable_rename_error(&std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "denied"
+        )));
+        #[cfg(windows)]
+        {
+            assert!(is_retryable_rename_error(&std::io::Error::from_raw_os_error(5)));
+            assert!(is_retryable_rename_error(&std::io::Error::from_raw_os_error(32)));
+            assert!(is_retryable_rename_error(&std::io::Error::from_raw_os_error(33)));
+            assert!(!is_retryable_rename_error(&std::io::Error::from_raw_os_error(2)));
+        }
     }
 }

@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use zzz_capture::{Capture, Dump, Packet, GAME_PORT};
 use zzz_crypto::xorpad::XorPad;
-use zzz_export::{AccountSnapshot, ExportSettings, Izod, NanokaNames};
+use zzz_export::{AccountSnapshot, ExportSettings, Izod, NanokaNames, SnapshotAccount};
 use zzz_gamedata::GameData;
 use zzz_scan::{rarity_key, DecodeEvent, DiscStat, Scanner};
 use zzz_wire::{Message, Value};
@@ -83,6 +83,9 @@ enum Command {
         /// Override the embedded `datamine.json` with an external file.
         #[arg(long)]
         datamine: Option<PathBuf>,
+        /// Override the embedded `nap.json` protobuf XOR table with an external file.
+        #[arg(long)]
+        nap: Option<PathBuf>,
     },
     /// Dump the decoded protobuf structure of a recorded dump.
     ///
@@ -121,6 +124,9 @@ enum Command {
         /// Override the embedded `datamine.json` with an external file.
         #[arg(long)]
         datamine: Option<PathBuf>,
+        /// Override the embedded `nap.json` protobuf XOR table with an external file.
+        #[arg(long)]
+        nap: Option<PathBuf>,
     },
     /// Report what field numbers a capture actually carries, next to what
     /// `datamine.json` claims.
@@ -149,6 +155,9 @@ enum Command {
         /// Override the embedded `datamine.json` with an external file.
         #[arg(long)]
         datamine: Option<PathBuf>,
+        /// Override the embedded `nap.json` protobuf XOR table with an external file.
+        #[arg(long)]
+        nap: Option<PathBuf>,
     },
     /// Write the decoded inventory as ZOD JSON or `zzz-calculator-account-snapshot` v1 JSON.
     Export {
@@ -172,6 +181,9 @@ enum Command {
         /// Override the embedded `datamine.json` with an external file.
         #[arg(long)]
         datamine: Option<PathBuf>,
+        /// Override the embedded `nap.json` protobuf XOR table with an external file.
+        #[arg(long)]
+        nap: Option<PathBuf>,
         #[command(flatten)]
         selection: SelectionArgs,
     },
@@ -220,6 +232,9 @@ enum Command {
         /// Override the embedded `datamine.json` with an external file.
         #[arg(long)]
         datamine: Option<PathBuf>,
+        /// Override the embedded `nap.json` protobuf XOR table with an external file.
+        #[arg(long)]
+        nap: Option<PathBuf>,
     },
     /// Headless managed capture bridge coordinated via `<task-dir>` files.
     ///
@@ -333,6 +348,7 @@ pub fn run() -> ExitCode {
             discs,
             expect,
             datamine,
+            nap,
         } => report(replay(
             &input,
             region.as_deref(),
@@ -340,6 +356,7 @@ pub fn run() -> ExitCode {
             discs,
             expect.as_deref(),
             datamine.as_deref(),
+            nap.as_deref(),
         )),
         Command::Probe {
             input,
@@ -349,6 +366,7 @@ pub fn run() -> ExitCode {
             limit,
             depth,
             datamine,
+            nap,
         } => report(probe(
             &input,
             region.as_deref(),
@@ -357,6 +375,7 @@ pub fn run() -> ExitCode {
             limit,
             depth,
             datamine.as_deref(),
+            nap.as_deref(),
         )),
         Command::Census {
             input,
@@ -364,12 +383,14 @@ pub fn run() -> ExitCode {
             seed,
             baseline,
             datamine,
+            nap,
         } => report(census::run(
             &input,
             region.as_deref(),
             seed.as_deref(),
             baseline.as_deref(),
             datamine.as_deref(),
+            nap.as_deref(),
         )),
         Command::Export {
             input,
@@ -378,6 +399,7 @@ pub fn run() -> ExitCode {
             format,
             out,
             datamine,
+            nap,
             selection,
         } => report(export(
             &input,
@@ -386,6 +408,7 @@ pub fn run() -> ExitCode {
             format,
             &out,
             datamine.as_deref(),
+            nap.as_deref(),
             ExportSettings::from(&selection),
         )),
         Command::Live {
@@ -398,6 +421,7 @@ pub fn run() -> ExitCode {
             selection,
             seconds,
             datamine,
+            nap,
         } => report(live(LiveOptions {
             input: input.as_deref(),
             region: region.as_deref(),
@@ -408,6 +432,7 @@ pub fn run() -> ExitCode {
             settings: ExportSettings::from(&selection),
             seconds,
             datamine: datamine.as_deref(),
+            nap: nap.as_deref(),
         })),
         Command::Bridge {
             task_dir,
@@ -847,6 +872,7 @@ fn replay(
     list_discs: bool,
     expect: Option<&Path>,
     datamine: Option<&Path>,
+    nap: Option<&Path>,
 ) -> Result<(), String> {
     let dump = Dump::load(input).map_err(|error| error.to_string())?;
     let mut min_time = i64::MAX;
@@ -882,7 +908,8 @@ fn replay(
     );
     structure_report(&dump);
 
-    let data = GameData::load_with_datamine(datamine).map_err(|error| error.to_string())?;
+    let data =
+        GameData::load_with_overrides(datamine, nap).map_err(|error| error.to_string())?;
     let candidates = candidate_seeds(&data, region, seed)?;
     println!(
         "\nDecoding against the embedded data ({} regions)",
@@ -1007,12 +1034,14 @@ fn probe(
     limit: usize,
     depth: u32,
     datamine: Option<&Path>,
+    nap: Option<&Path>,
 ) -> Result<(), String> {
     let dump = Dump::load(input).map_err(|error| error.to_string())?;
     if dump.is_empty() {
         return Err(format!("{}: the dump has no packets", input.display()));
     }
-    let data = GameData::load_with_datamine(datamine).map_err(|error| error.to_string())?;
+    let data =
+        GameData::load_with_overrides(datamine, nap).map_err(|error| error.to_string())?;
     let candidates = candidate_seeds(&data, region, seed)?;
     let (chosen, detection) = choose_seed(&dump, &data, &candidates);
     for line in &detection {
@@ -1269,6 +1298,7 @@ fn export(
     format: ExportFormat,
     out: &str,
     datamine: Option<&Path>,
+    nap: Option<&Path>,
     settings: ExportSettings,
 ) -> Result<(), String> {
     let to_stdout = out == "-";
@@ -1281,7 +1311,8 @@ fn export(
     };
 
     let dump = Dump::load(input).map_err(|error| error.to_string())?;
-    let data = GameData::load_with_datamine(datamine).map_err(|error| error.to_string())?;
+    let data =
+        GameData::load_with_overrides(datamine, nap).map_err(|error| error.to_string())?;
     let candidates = candidate_seeds(&data, region, seed)?;
     let (chosen, detection) = choose_seed(&dump, &data, &candidates);
     for line in detection {
@@ -1372,7 +1403,12 @@ fn export(
             ));
         }
         ExportFormat::AccountSnapshot => {
-            let snapshot = AccountSnapshot::from_inventory(inventory);
+            let resolved_server = resolve_export_server_label(&label, seed_value, &data);
+            let account = resolved_server.map(|server| SnapshotAccount {
+                uid: None,
+                server: Some(server),
+            });
+            let snapshot = AccountSnapshot::from_inventory_with_account(inventory, account);
             let json = snapshot
                 .to_json()
                 .map_err(|error| format!("failed to serialize account-snapshot: {error}"))?;
@@ -1445,6 +1481,7 @@ struct LiveOptions<'a> {
     settings: ExportSettings,
     seconds: u64,
     datamine: Option<&'a Path>,
+    nap: Option<&'a Path>,
 }
 
 /// `zzzcli live`: serve the inventory to the optimizer as it is captured.
@@ -1468,9 +1505,11 @@ fn live(options: LiveOptions<'_>) -> Result<(), String> {
         settings,
         seconds,
         datamine,
+        nap,
     } = options;
 
-    let data = GameData::load_with_datamine(datamine).map_err(|error| error.to_string())?;
+    let data =
+        GameData::load_with_overrides(datamine, nap).map_err(|error| error.to_string())?;
     let candidates = candidate_seeds(&data, region, seed)?;
 
     let server = zzz_live::Server::new();
@@ -1926,6 +1965,22 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     tmp.push(".tmp");
     std::fs::write(&tmp, bytes)?;
     std::fs::rename(&tmp, path)
+}
+
+fn resolve_export_server_label(label: &str, seed_value: u64, data: &GameData) -> Option<String> {
+    let trimmed = label.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed == "custom" || trimmed == "--seed" {
+        return data.datamine.xor_seeds.iter().find_map(|(name, text)| {
+            u64::from_str_radix(text.trim_start_matches("0x"), 16)
+                .ok()
+                .filter(|&v| v == seed_value)
+                .map(|_| name.clone())
+        });
+    }
+    Some(trimmed.to_string())
 }
 
 /// Region name and seed pairs to try, most specific first.
@@ -2399,6 +2454,22 @@ mod tests {
         assert_eq!(
             hex_preview(&long),
             "00 01 02 03 04 05 06 07 08 09 0A 0B 0C 0D 0E 0F .. (20 bytes)"
+        );
+    }
+
+    #[test]
+    fn export_server_label_resolves_seed_and_never_emits_cli_flag() {
+        let data = GameData::load().unwrap();
+        let cn_seed = data.seed_for_region("CN").unwrap();
+        assert_eq!(
+            resolve_export_server_label("--seed", cn_seed, &data).as_deref(),
+            Some("CN")
+        );
+        assert_eq!(resolve_export_server_label("--seed", 0xDEAD_BEEF, &data), None);
+        assert_eq!(resolve_export_server_label("custom", 0xDEAD_BEEF, &data), None);
+        assert_eq!(
+            resolve_export_server_label("Europe", cn_seed, &data).as_deref(),
+            Some("Europe")
         );
     }
 }

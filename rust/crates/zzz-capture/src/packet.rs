@@ -90,13 +90,22 @@ impl Ipv4Reassembler {
             return None;
         }
         let total_len = usize::from(u16::from_be_bytes([packet[2], packet[3]]));
-        let end = if total_len >= header_len {
-            total_len.min(packet.len())
-        } else {
+        let end = if total_len == 0 {
+            // TX offload can leave IPv4 total_len == 0; fall back to captured buffer length.
             packet.len()
+        } else if total_len < header_len || total_len > packet.len() {
+            // Reject malformed total_len (< header_len) and truncated fragments
+            // (total_len > packet.len()) rather than reassembling garbage or short slices.
+            return None;
+        } else {
+            total_len
         };
         let payload = &packet[header_len..end];
         if payload.is_empty() {
+            return None;
+        }
+        // RFC 791: every non-final IPv4 fragment payload length must be a multiple of 8 bytes.
+        if more_fragments && payload.len() % 8 != 0 {
             return None;
         }
         let frag_end = frag_offset.checked_add(payload.len())?;
@@ -136,7 +145,13 @@ impl Ipv4Reassembler {
             entry.first_header = Some(packet[..header_len].to_vec());
         }
         if !more_fragments {
-            entry.total_payload_len = Some(frag_end);
+            if let Some(existing_total) = entry.total_payload_len {
+                if existing_total != frag_end {
+                    return None;
+                }
+            } else {
+                entry.total_payload_len = Some(frag_end);
+            }
         }
         entry
             .fragments
@@ -475,5 +490,44 @@ mod tests {
         let frag_other = make_ipv4_fragment(0x8888, 0, true, &[1u8; 16]);
         assert!(reassembler.process_ip(&frag_other, 10 + IPV4_REASSEMBLY_TTL_SECS + 1).is_none());
         assert_eq!(reassembler.entries.len(), 1);
+    }
+
+    #[test]
+    fn ipv4_reassembler_rejects_truncated_malformed_unaligned_and_conflicting_fragments() {
+        let mut reassembler = Ipv4Reassembler::new();
+
+        // Truncated fragment (declared total_len > actual buffer length) is dropped.
+        let mut truncated = make_ipv4_fragment(0x1111, 0, true, &[0u8; 16]);
+        truncated.pop();
+        assert!(reassembler.process_ip(&truncated, 10).is_none());
+        assert!(reassembler.entries.is_empty());
+
+        // Malformed total_len (0 < total_len < header_len) is dropped.
+        let mut malformed = make_ipv4_fragment(0x1112, 0, true, &[0u8; 16]);
+        malformed[2..4].copy_from_slice(&12u16.to_be_bytes());
+        assert!(reassembler.process_ip(&malformed, 10).is_none());
+        assert!(reassembler.entries.is_empty());
+
+        // Non-final fragment whose payload length is not a multiple of 8 is dropped.
+        let unaligned = make_ipv4_fragment(0x1113, 0, true, &[0u8; 10]);
+        assert!(reassembler.process_ip(&unaligned, 10).is_none());
+        assert!(reassembler.entries.is_empty());
+
+        // Conflicting duplicate final fragment with different length does not corrupt total_payload_len.
+        let payload = b"0123456789abcdef";
+        let mut udp_bytes = Vec::new();
+        udp_bytes.extend_from_slice(&20501u16.to_be_bytes());
+        udp_bytes.extend_from_slice(&51234u16.to_be_bytes());
+        udp_bytes.extend_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
+        udp_bytes.extend_from_slice(&[0, 0]);
+        udp_bytes.extend_from_slice(payload);
+
+        let frag1 = make_ipv4_fragment(0x2222, 0, true, &udp_bytes[..16]);
+        let frag2 = make_ipv4_fragment(0x2222, 16, false, &udp_bytes[16..]);
+        let frag2_conflict = make_ipv4_fragment(0x2222, 16, false, &[0xAA; 4]);
+        assert!(reassembler.process_ip(&frag2, 10).is_none());
+        assert!(reassembler.process_ip(&frag2_conflict, 10).is_none());
+        let complete = reassembler.process_ip(&frag1, 10).expect("original frag2 intact");
+        assert_eq!(parse_udp(&complete).unwrap().payload, payload);
     }
 }

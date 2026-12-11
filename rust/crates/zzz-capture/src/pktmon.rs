@@ -37,7 +37,8 @@ use windows_sys::Win32::System::Diagnostics::Etw::{
     CloseTrace, ControlTraceW, EnableTraceEx2, OpenTraceW, ProcessTrace, StartTraceW,
     TdhGetProperty, CONTROLTRACE_HANDLE, EVENT_CONTROL_CODE_DISABLE_PROVIDER,
     EVENT_CONTROL_CODE_ENABLE_PROVIDER, EVENT_RECORD, EVENT_TRACE_CONTROL_FLUSH,
-    EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_LOGFILEW, EVENT_TRACE_PROPERTIES,
+    EVENT_TRACE_CONTROL_QUERY, EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_LOGFILEW,
+    EVENT_TRACE_PROPERTIES,
     EVENT_TRACE_REAL_TIME_MODE, PROCESSTRACE_HANDLE, PROCESS_TRACE_MODE_EVENT_RECORD,
     PROCESS_TRACE_MODE_REAL_TIME, PROPERTY_DATA_DESCRIPTOR, TRACE_LEVEL_INFORMATION,
     WNODE_FLAG_TRACED_GUID,
@@ -213,23 +214,39 @@ fn strip_wifi_80211(frame: &[u8]) -> Option<&[u8]> {
 }
 
 fn looks_like_ip(slice: &[u8]) -> bool {
-    match slice.first().map(|b| b >> 4) {
-        Some(4) => slice.len() >= 20,
-        Some(6) => slice.len() >= 40,
+    match slice.first().copied().map(|b| (b >> 4, b & 0x0F)) {
+        Some((4, ihl)) => {
+            let header_len = usize::from(ihl) * 4;
+            header_len >= 20 && slice.len() >= header_len
+        }
+        Some((6, _)) => slice.len() >= 40,
         _ => false,
     }
+}
+
+fn is_ipv4_udp_fragment(ip_slice: &[u8]) -> bool {
+    if ip_slice.len() < 20 || (ip_slice[0] >> 4) != 4 || ip_slice[9] != IPPROTO_UDP {
+        return false;
+    }
+    let flags_and_offset = u16::from_be_bytes([ip_slice[6], ip_slice[7]]);
+    (flags_and_offset & 0x3FFF) != 0
 }
 
 fn extract_ip_payload(packet_type: u16, bytes: &[u8]) -> Option<&[u8]> {
     match packet_type {
         PKTMON_PAYLOAD_ETHERNET => strip_link_layer(LINKTYPE_ETHERNET, bytes),
-        PKTMON_PAYLOAD_WIFI => strip_wifi_80211(bytes)
-            .or_else(|| strip_link_layer(LINKTYPE_ETHERNET, bytes))
-            .or_else(|| looks_like_ip(bytes).then_some(bytes)),
+        // On Native Wi-Fi miniports, PktMon delivers either IEEE 802.11 frames
+        // or Ethernet-emulated frames. Do not fall through undecodable encrypted
+        // 802.11 frames into raw-IP probing.
+        PKTMON_PAYLOAD_WIFI => {
+            strip_wifi_80211(bytes).or_else(|| strip_link_layer(LINKTYPE_ETHERNET, bytes))
+        }
         PKTMON_PAYLOAD_IP => looks_like_ip(bytes).then_some(bytes),
+        // Try explicit link-layer framing (Ethernet, 802.11) before raw-IP probing
+        // so 802.11 frames whose first nibble happens to be 4 or 6 are stripped first.
         PKTMON_PAYLOAD_UNKNOWN => strip_link_layer(LINKTYPE_ETHERNET, bytes)
-            .or_else(|| looks_like_ip(bytes).then_some(bytes))
-            .or_else(|| strip_wifi_80211(bytes)),
+            .or_else(|| strip_wifi_80211(bytes))
+            .or_else(|| looks_like_ip(bytes).then_some(bytes)),
         _ => None,
     }
 }
@@ -251,7 +268,7 @@ fn normalize_ports(ports: &[u16]) -> Vec<u16> {
 /// reassembling fragmented IPv4 UDP packets when `reassembler` is provided.
 ///
 /// Supports Ethernet frames (`PKTMON_PAYLOAD_ETHERNET`, including VLAN tags),
-/// IEEE 802.11 Wi-Fi frames (`PKTMON_PAYLOAD_WIFI`, with Ethernet/IP fallback
+/// IEEE 802.11 Wi-Fi frames (`PKTMON_PAYLOAD_WIFI`, with Ethernet fallback
 /// for Native Wi-Fi miniports), raw IPv4/IPv6 packets (`PKTMON_PAYLOAD_IP`,
 /// e.g. Wintun/VPN adapters), and unknown payloads via fallback probing.
 fn decode_pktmon_payload_with_reassembler(
@@ -390,11 +407,31 @@ struct SharedCounters {
     data_source_count: AtomicUsize,
 }
 
+impl SharedCounters {
+    fn reset_for_fallback(&self) {
+        self.stopped.store(false, Ordering::Release);
+        self.packets.store(0, Ordering::Relaxed);
+        self.skipped.store(0, Ordering::Relaxed);
+        self.dropped_events.store(0, Ordering::Relaxed);
+        self.missed_packets.store(0, Ordering::Release);
+        self.direction_conflicts.store(0, Ordering::Relaxed);
+        self.stream_warnings.store(0, Ordering::Relaxed);
+        self.stream_error_code.store(0, Ordering::Release);
+        self.stream_fatal.store(false, Ordering::Release);
+        self.data_source_count.store(0, Ordering::Release);
+    }
+}
+
 struct SinkState {
     counters: Arc<SharedCounters>,
     sender: Mutex<Option<mpsc::Sender<Packet>>>,
     deduper: Mutex<PacketDeduper>,
-    reassembler: Mutex<Ipv4Reassembler>,
+    /// Optional IPv4 fragment reassembler. Live PktMon sessions install kernel
+    /// L4 UDP port filters, which under RFC 791 cannot match trailing IPv4
+    /// fragments (`frag_offset > 0`, no UDP header); keeping `reassembler` as
+    /// `None` on kernel-port-filtered live sessions preserves immediate Fragment 0
+    /// delivery instead of swallowing Fragment 0 until TTL eviction.
+    reassembler: Option<Mutex<Ipv4Reassembler>>,
 }
 
 impl SinkState {
@@ -403,13 +440,31 @@ impl SinkState {
             counters,
             sender: Mutex::new(Some(sender)),
             deduper: Mutex::new(PacketDeduper::new(DEDUP_WINDOW)),
-            reassembler: Mutex::new(Ipv4Reassembler::new()),
+            reassembler: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_reassembler(counters: Arc<SharedCounters>, sender: mpsc::Sender<Packet>) -> Self {
+        Self {
+            counters,
+            sender: Mutex::new(Some(sender)),
+            deduper: Mutex::new(PacketDeduper::new(DEDUP_WINDOW)),
+            reassembler: Some(Mutex::new(Ipv4Reassembler::new())),
         }
     }
 
     fn close_sender(&self) {
         if let Ok(mut guard) = self.sender.lock() {
             guard.take();
+        }
+    }
+
+    fn accept_dedup(&self, pkt_group_id: u64, pkt_number: u16) -> bool {
+        if let Ok(mut deduper) = self.deduper.lock() {
+            deduper.accept(pkt_group_id, pkt_number)
+        } else {
+            true
         }
     }
 
@@ -424,33 +479,79 @@ impl SinkState {
         if self.counters.stopped.load(Ordering::Acquire) {
             return;
         }
-        // Deduplicate multi-component copies before IPv4 fragment reassembly so
-        // identical fragments observed across NIC/NDIS/TCPIP layers do not churn
-        // the reassembly table.
-        if let Ok(mut deduper) = self.deduper.lock() {
-            if !deduper.accept(pkt_group_id, pkt_number) {
-                return;
-            }
-        }
         let now_sec = unix_seconds();
-        let decoded = {
-            let mut reassembler = self
-                .reassembler
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            decode_pktmon_payload_with_reassembler(
+
+        let (packet, conflict) = if let Some(reassembler_lock) = self.reassembler.as_ref() {
+            let Some(ip_slice) = extract_ip_payload(packet_type, bytes) else {
+                self.counters.skipped.fetch_add(1, Ordering::Relaxed);
+                return;
+            };
+            if is_ipv4_udp_fragment(ip_slice) {
+                // Only deduplicate valid IPv4 UDP fragments so undecodable outer
+                // frames never blacklist later decodable copies, while duplicate
+                // copies of the same fragment do not churn the reassembly table.
+                if !self.accept_dedup(pkt_group_id, pkt_number) {
+                    return;
+                }
+                let assembled = {
+                    let mut reassembler = reassembler_lock
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    reassembler.process_ip(ip_slice, now_sec)
+                };
+                let Some(ip_packet) = assembled else {
+                    return;
+                };
+                let Some(decoded) = decode_pktmon_payload_with_reassembler(
+                    PKTMON_PAYLOAD_IP,
+                    &ip_packet,
+                    &self.counters.ports,
+                    direction_name,
+                    None,
+                    now_sec,
+                ) else {
+                    self.counters.skipped.fetch_add(1, Ordering::Relaxed);
+                    return;
+                };
+                decoded
+            } else {
+                let Some(decoded) = decode_pktmon_payload_with_reassembler(
+                    PKTMON_PAYLOAD_IP,
+                    ip_slice,
+                    &self.counters.ports,
+                    direction_name,
+                    None,
+                    now_sec,
+                ) else {
+                    self.counters.skipped.fetch_add(1, Ordering::Relaxed);
+                    return;
+                };
+                if !self.accept_dedup(pkt_group_id, pkt_number) {
+                    return;
+                }
+                decoded
+            }
+        } else {
+            // Decode BEFORE deduplicating so undecodable multi-component copies
+            // (encrypted 802.11, PPPoE 0x8864, outer VPN tunnel packets) never
+            // blacklist subsequent decodable plaintext Ethernet/IP copies.
+            let Some(decoded) = decode_pktmon_payload_with_reassembler(
                 packet_type,
                 bytes,
                 &self.counters.ports,
                 direction_name,
-                Some(&mut reassembler),
+                None,
                 now_sec,
-            )
+            ) else {
+                self.counters.skipped.fetch_add(1, Ordering::Relaxed);
+                return;
+            };
+            if !self.accept_dedup(pkt_group_id, pkt_number) {
+                return;
+            }
+            decoded
         };
-        let Some((packet, conflict)) = decoded else {
-            self.counters.skipped.fetch_add(1, Ordering::Relaxed);
-            return;
-        };
+
         if conflict {
             self.counters
                 .direction_conflicts
@@ -628,11 +729,13 @@ impl PacketMonitorProtocolConstraint {
     }
 
     fn udp_source_port(port: u16) -> Self {
-        Self::udp_port("ZZZ UDP src", port, true)
+        let name = format!("ZZZ UDP src {port}");
+        Self::udp_port(&name, port, true)
     }
 
     fn udp_destination_port(port: u16) -> Self {
-        Self::udp_port("ZZZ UDP dst", port, false)
+        let name = format!("ZZZ UDP dst {port}");
+        Self::udp_port(&name, port, false)
     }
 }
 
@@ -1006,6 +1109,8 @@ impl RealtimeSession {
         let hr = unsafe { (api.attach_output_to_session)(session, stream) };
         if hr < 0 {
             unsafe {
+                let sink = &*sink_ptr;
+                sink.counters.stopped.store(true, Ordering::Release);
                 (api.close_realtime_stream)(stream);
                 (api.close_session_handle)(session);
                 (api.uninitialize)(handle);
@@ -1017,6 +1122,8 @@ impl RealtimeSession {
         let hr = unsafe { (api.set_session_active)(session, 1) };
         if hr < 0 {
             unsafe {
+                let sink = &*sink_ptr;
+                sink.counters.stopped.store(true, Ordering::Release);
                 (api.close_realtime_stream)(stream);
                 (api.close_session_handle)(session);
                 (api.uninitialize)(handle);
@@ -1087,11 +1194,11 @@ impl Drop for RealtimeSession {
 // ---------------------------------------------------------------------------
 
 type LegacyStatusBuf = [u8; 0x103C];
-type LegacyAddFilterFn = unsafe extern "C" fn(*const LegacyFilter) -> u32;
-type LegacyRemoveAllFiltersFn = unsafe extern "C" fn() -> u32;
-type LegacyStartFn = unsafe extern "C" fn(*const LegacyStartParams, *mut c_void) -> u32;
-type LegacyStopFn = unsafe extern "C" fn(*mut LegacyStatusBuf) -> u32;
-type LegacyGetStatusFn = unsafe extern "C" fn(*mut LegacyStatusBuf) -> u32;
+type LegacyAddFilterFn = unsafe extern "system" fn(*const LegacyFilter) -> u32;
+type LegacyRemoveAllFiltersFn = unsafe extern "system" fn() -> u32;
+type LegacyStartFn = unsafe extern "system" fn(*const LegacyStartParams, *mut c_void) -> u32;
+type LegacyStopFn = unsafe extern "system" fn(*mut LegacyStatusBuf) -> u32;
+type LegacyGetStatusFn = unsafe extern "system" fn(*mut LegacyStatusBuf) -> u32;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -1150,7 +1257,8 @@ struct LegacyFilter {
 impl LegacyFilter {
     fn udp_port(port: u16) -> Self {
         let mut name = [0u8; 128];
-        let name_bytes: Vec<u8> = "ZZZ UDP"
+        let label = format!("ZZZ UDP {port}");
+        let name_bytes: Vec<u8> = label
             .encode_utf16()
             .flat_map(u16::to_le_bytes)
             .collect();
@@ -1424,7 +1532,11 @@ unsafe extern "system" fn etw_buffer_callback(logfile: *mut EVENT_TRACE_LOGFILEW
     if ctx_ptr.is_null() {
         return 0;
     }
-    if (*ctx_ptr).running.load(Ordering::Acquire) {
+    // Note: in `PROCESS_TRACE_MODE_REAL_TIME`, `LogfileHeader.Anonymous2` holds
+    // `LogInstanceGuid` (NOT `.etl` `EventsLost` stats). Always query true loss
+    // counts via `ControlTraceW(QUERY / FLUSH / STOP)` `EVENT_TRACE_PROPERTIES`.
+    let ctx = &*ctx_ptr;
+    if ctx.running.load(Ordering::Acquire) {
         1
     } else {
         0
@@ -1592,7 +1704,43 @@ impl LegacyEtwSession {
         Ok(this)
     }
 
-    fn shutdown_keep_module(&mut self) {
+    fn record_etw_lost_from_props(&self, props: &EVENT_TRACE_PROPERTIES) {
+        if self.ctx_ptr.is_null() {
+            return;
+        }
+        let total_lost = (props.EventsLost as u64)
+            .saturating_add(props.LogBuffersLost as u64)
+            .saturating_add(props.RealTimeBuffersLost as u64);
+        if total_lost > 0 {
+            unsafe {
+                let ctx = &*self.ctx_ptr;
+                ctx.sink
+                    .counters
+                    .missed_packets
+                    .fetch_max(total_lost, Ordering::AcqRel);
+            }
+        }
+    }
+
+    fn query_missed_packets(&self) {
+        if !self.session_started || self.closed || self.ctx_ptr.is_null() {
+            return;
+        }
+        let mut props = EtwSessionProperties::new(&self.logger_name_wide, self.session_guid);
+        let err = unsafe {
+            ControlTraceW(
+                self.control_handle,
+                self.logger_name_wide.as_ptr(),
+                &mut props.properties,
+                EVENT_TRACE_CONTROL_QUERY,
+            )
+        };
+        if err == NO_ERROR {
+            self.record_etw_lost_from_props(&props.properties);
+        }
+    }
+
+    fn cleanup_resources(&mut self) {
         if self.closed {
             return;
         }
@@ -1627,20 +1775,28 @@ impl LegacyEtwSession {
                 (*self.ctx_ptr).running.store(false, Ordering::Release);
             }
             if self.session_started {
-                let mut props =
+                let mut flush_props =
                     EtwSessionProperties::new(&self.logger_name_wide, self.session_guid);
-                let _ = ControlTraceW(
+                let flush_err = ControlTraceW(
                     self.control_handle,
                     self.logger_name_wide.as_ptr(),
-                    &mut props.properties,
+                    &mut flush_props.properties,
                     EVENT_TRACE_CONTROL_FLUSH,
                 );
+                if flush_err == NO_ERROR {
+                    self.record_etw_lost_from_props(&flush_props.properties);
+                }
+                let mut stop_props =
+                    EtwSessionProperties::new(&self.logger_name_wide, self.session_guid);
                 let stop_err = ControlTraceW(
                     self.control_handle,
                     self.logger_name_wide.as_ptr(),
-                    &mut props.properties,
+                    &mut stop_props.properties,
                     EVENT_TRACE_CONTROL_STOP,
                 );
+                if stop_err == NO_ERROR {
+                    self.record_etw_lost_from_props(&stop_props.properties);
+                }
                 let _ = stop_err == NO_ERROR || stop_err == ERROR_WMI_INSTANCE_NOT_FOUND;
                 self.session_started = false;
             }
@@ -1665,8 +1821,16 @@ impl LegacyEtwSession {
         }
     }
 
+    /// Used by `open()` error paths where the caller still owns `module` and
+    /// will call `FreeLibrary(module)`. Clears `self.module` so `Drop` never
+    /// double-frees the DLL handle.
+    fn shutdown_keep_module(&mut self) {
+        self.cleanup_resources();
+        self.module = ptr::null_mut();
+    }
+
     fn shutdown(&mut self) {
-        self.shutdown_keep_module();
+        self.cleanup_resources();
         unsafe {
             if !self.module.is_null() {
                 FreeLibrary(self.module);
@@ -1769,7 +1933,7 @@ impl Capture {
             match RealtimeSession::open(module, rt_api, Arc::clone(&counters), sender.clone()) {
                 Ok(session) => ("pktmon-realtime", BackendSession::Realtime(session)),
                 Err(rt_error) if should_fallback_from_realtime_error(&rt_error) => {
-                    counters.data_source_count.store(0, Ordering::Release);
+                    counters.reset_for_fallback();
                     match unsafe { LegacyApi::load(module) }.and_then(|legacy_api| {
                         LegacyEtwSession::open(module, legacy_api, Arc::clone(&counters), sender)
                     }) {
@@ -1897,10 +2061,15 @@ impl Capture {
     }
 
     pub fn missed_packets(&self) -> u64 {
+        if let Ok(guard) = self.inner.session.lock() {
+            if let Some(BackendSession::Legacy(legacy)) = guard.as_ref() {
+                legacy.query_missed_packets();
+            }
+        }
         self.inner
             .counters
             .missed_packets
-            .load(Ordering::Relaxed)
+            .load(Ordering::Acquire)
     }
 
     /// Compact runtime diagnostic summary for startup and timeout logs.
@@ -2333,7 +2502,7 @@ mod tests {
             data_source_count: AtomicUsize::new(1),
         });
         let (tx, rx) = mpsc::channel();
-        let sink = SinkState::new(Arc::clone(&counters), tx);
+        let sink = SinkState::with_reassembler(Arc::clone(&counters), tx);
 
         // Secondary port 20502 passes cleanly.
         let alt_ip = ipv4_udp(20502, 51000, b"alt-port-kcp");
@@ -2374,9 +2543,80 @@ mod tests {
         let f2 = make_frag(16, false, &udp_bytes[16..]);
         sink.deliver(PKTMON_PAYLOAD_ETHERNET, &f1, 501, 1, Some(PKTMON_DIR_IN));
         assert!(rx.try_recv().is_err());
+        assert_eq!(counters.skipped.load(Ordering::Relaxed), 0);
         sink.deliver(PKTMON_PAYLOAD_ETHERNET, &f2, 502, 1, Some(PKTMON_DIR_IN));
         let assembled = rx.try_recv().expect("reassembled fragmented packet");
         assert_eq!(assembled.direction, Direction::Incoming);
         assert_eq!(assembled.data, payload);
+
+        // Live kernel-port-filtered SinkState::new delivers Fragment 0 immediately
+        // (instead of stalling on trailing fragments dropped by L4 port filters).
+        let (tx_live, rx_live) = mpsc::channel();
+        let live_sink = SinkState::new(Arc::clone(&counters), tx_live);
+        live_sink.deliver(PKTMON_PAYLOAD_ETHERNET, &f1, 601, 1, Some(PKTMON_DIR_IN));
+        let frag0 = rx_live
+            .try_recv()
+            .expect("live port-filtered sink delivers Fragment 0");
+        assert_eq!(frag0.data, &payload[..8]);
+    }
+
+    #[test]
+    fn deduper_does_not_blacklist_undecodable_copies_before_plaintext_copy() {
+        let counters = Arc::new(SharedCounters {
+            ports: vec![GAME_PORT],
+            stopped: AtomicBool::new(false),
+            packets: AtomicU64::new(0),
+            skipped: AtomicU64::new(0),
+            dropped_events: AtomicU64::new(0),
+            missed_packets: AtomicU64::new(0),
+            direction_conflicts: AtomicU64::new(0),
+            stream_warnings: AtomicU64::new(0),
+            stream_error_code: AtomicU32::new(0),
+            stream_fatal: AtomicBool::new(false),
+            data_source_count: AtomicUsize::new(1),
+        });
+        let (tx, rx) = mpsc::channel();
+        let sink = SinkState::new(Arc::clone(&counters), tx);
+
+        // First copy: encrypted 802.11 frame (high nibble 4 on byte 0!) with group=77, num=1.
+        let mut encrypted_wifi = vec![0u8; 40];
+        encrypted_wifi[0..2].copy_from_slice(&0x4048u16.to_le_bytes()); // Data + Protected + subtype 4
+        sink.deliver(PKTMON_PAYLOAD_WIFI, &encrypted_wifi, 77, 1, Some(PKTMON_DIR_RX));
+        assert!(rx.try_recv().is_err());
+
+        // Second copy: PPPoE (0x8864) outer frame with same (77, 1).
+        let pppoe = ethernet_frame(0x8864, &[0u8; 32]);
+        sink.deliver(PKTMON_PAYLOAD_ETHERNET, &pppoe, 77, 1, Some(PKTMON_DIR_RX));
+        assert!(rx.try_recv().is_err());
+
+        // Third copy: outer VPN UDP packet on non-game port with same (77, 1).
+        let outer_vpn = ethernet_frame(0x0800, &ipv4_udp(51820, 51820, b"wireguard"));
+        sink.deliver(PKTMON_PAYLOAD_ETHERNET, &outer_vpn, 77, 1, Some(PKTMON_DIR_RX));
+        assert!(rx.try_recv().is_err());
+
+        // Fourth copy: plaintext Ethernet/IP game packet with the SAME (77, 1) must still succeed!
+        let plain_eth = ethernet_frame(0x0800, &ipv4_udp(GAME_PORT, 54321, b"plaintext-kcp"));
+        sink.deliver(PKTMON_PAYLOAD_ETHERNET, &plain_eth, 77, 1, Some(PKTMON_DIR_RX));
+        let delivered = rx.try_recv().expect("plaintext copy must not be blacklisted");
+        assert_eq!(delivered.data, b"plaintext-kcp");
+
+        // Fifth copy: duplicate plaintext copy with same (77, 1) IS deduplicated.
+        sink.deliver(PKTMON_PAYLOAD_ETHERNET, &plain_eth, 77, 1, Some(PKTMON_DIR_RX));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(counters.packets.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn unknown_payload_strips_wifi_before_ip_probe_when_first_nibble_is_four() {
+        let ip = ipv4_udp(54321, GAME_PORT, b"wifi-nibble-4");
+        // Subtype 4 (Null/CF-Ack Data) has byte 0 == 0x48 (high nibble == 4).
+        let mut wifi = vec![0u8; 24];
+        wifi[0..2].copy_from_slice(&0x0048u16.to_le_bytes());
+        wifi.extend_from_slice(&[0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00, 0x08, 0x00]);
+        wifi.extend_from_slice(&ip);
+
+        let (pkt, _) = decode_pktmon_payload(PKTMON_PAYLOAD_UNKNOWN, &wifi, GAME_PORT, None)
+            .expect("802.11 stripped before raw-IP heuristic");
+        assert_eq!(pkt.data, b"wifi-nibble-4");
     }
 }
