@@ -242,9 +242,16 @@ enum Command {
         /// UDP port the game's traffic uses. Ignored with `--in`.
         #[arg(long, default_value_t = GAME_PORT)]
         port: u16,
+        /// Optional comma-separated list of UDP ports to capture (e.g. `20501,20502`).
+        /// When specified, overrides `--port`. Ignored with `--in`.
+        #[arg(long, value_delimiter = ',')]
+        ports: Vec<u16>,
         /// Override the embedded `datamine.json` with an external file.
         #[arg(long)]
         datamine: Option<PathBuf>,
+        /// Override the embedded `nap.json` protobuf XOR table with an external file.
+        #[arg(long)]
+        nap: Option<PathBuf>,
         /// Replay packets from a recorded dump instead of capturing live traffic.
         #[arg(long = "in")]
         input: Option<PathBuf>,
@@ -408,7 +415,9 @@ pub fn run() -> ExitCode {
             region,
             mode,
             port,
+            ports,
             datamine,
+            nap,
             input,
         } => bridge::run(bridge::BridgeOptions {
             task_dir,
@@ -416,7 +425,9 @@ pub fn run() -> ExitCode {
             region,
             mode,
             port,
+            ports,
             datamine,
+            nap,
             input,
         }),
         Command::SelfUpdate { check } => report(self_update(check)),

@@ -645,3 +645,76 @@ fn datamine_override_and_export_formats_work_end_to_end() {
     assert_eq!(status["phase"], "failed");
     assert_eq!(status["errorCode"], "INTERNAL_ERROR");
 }
+
+#[test]
+fn bridge_supports_external_nap_override_and_emits_integrity_and_server() {
+    let scratch = Scratch::new("nap-and-integrity");
+    scratch.touch_lease();
+    let task_id = "99999999-aaaa-4bbb-8ccc-dddddddddddd";
+    let embedded_nap = repo_path("../../../assets/nap.json");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_zzzcli"))
+        .args([
+            "bridge",
+            "--task-dir",
+            scratch.0.to_str().unwrap(),
+            "--task-id",
+            task_id,
+            "--region",
+            "auto",
+            "--mode",
+            "once",
+            "--datamine",
+            repo_path(EMBEDDED_DATAMINE).to_str().unwrap(),
+            "--nap",
+            embedded_nap.to_str().unwrap(),
+            "--ports",
+            "20501,20502",
+            "--in",
+            repo_path(GOLDEN_DUMP).to_str().unwrap(),
+        ])
+        .output()
+        .expect("run bridge with --nap and --ports");
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let status = read_json(&scratch.0.join("status.json"));
+    assert_eq!(status["phase"], "succeeded");
+    assert_eq!(status["integrity"]["complete"], true);
+    assert_eq!(status["integrity"]["allThreeLoaded"], true);
+    assert_eq!(status["integrity"]["settledByTimeout"], false);
+    assert_eq!(status["integrity"]["missedPackets"], 0);
+    assert_eq!(status["integrity"]["kcpGapsSkipped"], 0);
+    assert_eq!(
+        status["integrity"]["missingCategories"].as_array().unwrap().len(),
+        0
+    );
+
+    let snapshot = read_json(&scratch.0.join("snapshot.json"));
+    assert_eq!(snapshot["account"]["server"], "Europe");
+
+    // Empty nap override fails clearly with INTERNAL_ERROR.
+    let bad_nap = scratch.0.join("bad-nap.json");
+    fs::write(&bad_nap, "[]").unwrap();
+    let bad_out = Command::new(env!("CARGO_BIN_EXE_zzzcli"))
+        .args([
+            "bridge",
+            "--task-dir",
+            scratch.0.to_str().unwrap(),
+            "--task-id",
+            "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+            "--nap",
+            bad_nap.to_str().unwrap(),
+            "--in",
+            repo_path(GOLDEN_DUMP).to_str().unwrap(),
+        ])
+        .output()
+        .expect("run bridge with bad nap");
+    assert!(!bad_out.status.success());
+    let bad_status = read_json(&scratch.0.join("status.json"));
+    assert_eq!(bad_status["phase"], "failed");
+    assert_eq!(bad_status["errorCode"], "INTERNAL_ERROR");
+}

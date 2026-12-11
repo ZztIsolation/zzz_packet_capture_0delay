@@ -202,6 +202,11 @@ impl Capture {
         Self::open_filtered(&Self::port_filter(port), port)
     }
 
+    pub fn open_ports(ports: &[u16]) -> Result<Self, CaptureError> {
+        let port = ports.iter().copied().find(|&p| p != 0).unwrap_or(crate::GAME_PORT);
+        Self::open(port)
+    }
+
     pub fn open_filtered(filter: &str, port: u16) -> Result<Self, CaptureError> {
         let functions = load()?;
         let filter_c = CString::new(filter)
@@ -358,6 +363,10 @@ impl Capture {
     /// direction. Zero is what a healthy capture reports.
     pub fn direction_conflicts(&self) -> u64 {
         self.inner.direction_conflicts.load(Ordering::Relaxed)
+    }
+
+    pub fn missed_packets(&self) -> u64 {
+        0
     }
 
     pub fn diagnostics_summary(&self) -> Option<String> {

@@ -25,7 +25,7 @@ use clap::ValueEnum;
 use serde::Serialize;
 use zzz_capture::{Capture, CaptureError, Dump, Packet};
 use zzz_crypto::xorpad::XorPad;
-use zzz_export::{utc_now_iso8601, AccountSnapshot};
+use zzz_export::{utc_now_iso8601, AccountSnapshot, SnapshotAccount};
 use zzz_gamedata::GameData;
 use zzz_scan::Scanner;
 use zzz_wire::kcp::{SegmentHeader, CMD_ACK, CMD_PUSH, CMD_WASK, CMD_WINS, SEGMENT_HEADER_SIZE};
@@ -40,6 +40,7 @@ const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const DEFAULT_LEASE_TIMEOUT: Duration = Duration::from_secs(15);
 const LEASE_FUTURE_TOLERANCE: Duration = Duration::from_secs(2);
 const DEFAULT_ONCE_SETTLE_WINDOW: Duration = Duration::from_millis(2500);
+const DEFAULT_ONCE_COMPLETE_GRACE: Duration = Duration::from_millis(400);
 const DEFAULT_LOGIN_TIMEOUT: Duration = Duration::from_secs(180);
 const CAPTURE_PROGRESS_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -108,7 +109,9 @@ pub struct BridgeOptions {
     pub region: String,
     pub mode: BridgeMode,
     pub port: u16,
+    pub ports: Vec<u16>,
     pub datamine: Option<PathBuf>,
+    pub nap: Option<PathBuf>,
     pub input: Option<PathBuf>,
 }
 
@@ -120,6 +123,7 @@ struct BridgeTimings {
     poll_interval: Duration,
     lease_timeout: Duration,
     once_settle_window: Duration,
+    once_complete_grace: Duration,
     login_timeout: Duration,
     replay_start_delay: Duration,
     replay_packet_delay: Duration,
@@ -133,6 +137,10 @@ impl BridgeTimings {
             once_settle_window: env_duration_ms(
                 "ZZZ_BRIDGE_ONCE_SETTLE_MS",
                 DEFAULT_ONCE_SETTLE_WINDOW,
+            ),
+            once_complete_grace: env_duration_ms(
+                "ZZZ_BRIDGE_ONCE_COMPLETE_GRACE_MS",
+                DEFAULT_ONCE_COMPLETE_GRACE,
             ),
             login_timeout: env_duration_ms("ZZZ_BRIDGE_LOGIN_TIMEOUT_MS", DEFAULT_LOGIN_TIMEOUT),
             replay_start_delay: env_duration_ms("ZZZ_BRIDGE_REPLAY_START_DELAY_MS", Duration::ZERO),
@@ -160,6 +168,91 @@ struct SnapshotCounts {
     agents: usize,
 }
 
+/// Completeness and packet-loss telemetry attached to published snapshots so
+/// downstream consumers can refuse destructive overwrite on truncated captures.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CaptureIntegrity {
+    complete: bool,
+    all_three_loaded: bool,
+    settled_by_timeout: bool,
+    missed_packets: u64,
+    kcp_gaps_skipped: u64,
+    kcp_backlog_overflows: u64,
+    missing_categories: Vec<&'static str>,
+}
+
+fn evaluate_capture_integrity(
+    scanner: &Scanner<'_>,
+    missed_packets: u64,
+    settled_by_timeout: bool,
+) -> CaptureIntegrity {
+    let inv = scanner.inventory();
+    let extract = scanner.extract();
+    let kcp = scanner.kcp_stats();
+
+    let mut missing_categories = Vec::new();
+    if extract.disc_loads == 0 && inv.discs.is_empty() {
+        missing_categories.push("driveDiscs");
+    }
+    if extract.weapon_loads == 0 && inv.engines.is_empty() {
+        missing_categories.push("wEngines");
+    }
+    if extract.avatar_loads == 0 && inv.agents.is_empty() {
+        missing_categories.push("agents");
+    }
+
+    let all_three_loaded = !inv.discs.is_empty()
+        && !inv.engines.is_empty()
+        && !inv.agents.is_empty()
+        && extract.disc_loads > 0
+        && extract.weapon_loads > 0
+        && extract.avatar_loads > 0;
+
+    let complete = !settled_by_timeout
+        && missing_categories.is_empty()
+        && missed_packets == 0
+        && kcp.gaps_skipped == 0
+        && kcp.backlog_overflows == 0;
+
+    CaptureIntegrity {
+        complete,
+        all_three_loaded,
+        settled_by_timeout,
+        missed_packets,
+        kcp_gaps_skipped: kcp.gaps_skipped,
+        kcp_backlog_overflows: kcp.backlog_overflows,
+        missing_categories,
+    }
+}
+
+fn resolve_capture_ports(port: u16, ports: &[u16]) -> Vec<u16> {
+    let mut resolved = Vec::new();
+    if !ports.is_empty() {
+        for &p in ports {
+            if p != 0 && !resolved.contains(&p) {
+                resolved.push(p);
+            }
+        }
+    }
+    if resolved.is_empty() {
+        resolved.push(if port != 0 {
+            port
+        } else {
+            zzz_capture::GAME_PORT
+        });
+    }
+    resolved
+}
+
+fn format_ports_list(ports: &[u16]) -> String {
+    ports
+        .iter()
+        .map(u16::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct BridgeStatus {
@@ -176,6 +269,8 @@ struct BridgeStatus {
     snapshot_file: Option<&'static str>,
     snapshot_sha256: Option<String>,
     counts: SnapshotCounts,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    integrity: Option<CaptureIntegrity>,
     error_code: Option<&'static str>,
     detail: String,
     updated_at: String,
@@ -204,6 +299,7 @@ impl StatusPublisher {
                 snapshot_file: None,
                 snapshot_sha256: None,
                 counts: SnapshotCounts::default(),
+                integrity: None,
                 error_code: None,
                 detail: String::new(),
                 updated_at: String::new(),
@@ -494,7 +590,10 @@ pub fn run(options: BridgeOptions) -> ExitCode {
         }
     }
 
-    let data = match GameData::load_with_datamine(options.datamine.as_deref()) {
+    let data = match GameData::load_with_overrides(
+        options.datamine.as_deref(),
+        options.nap.as_deref(),
+    ) {
         Ok(data) => data,
         Err(error) => {
             publisher.emit(
@@ -555,10 +654,11 @@ pub fn run(options: BridgeOptions) -> ExitCode {
             .ok();
         source_guard.reader = reader;
     } else {
+        let capture_ports = resolve_capture_ports(options.port, &options.ports);
         // Optional WinDivert builds still unpack embedded files if needed; the
         // default PktMon build embeds nothing and this is a no-op.
         let _ = zzz_capture::driver::install_driver();
-        let capture = match Capture::open(options.port) {
+        let capture = match Capture::open_ports(&capture_ports) {
             Ok(capture) => capture,
             Err(error) => {
                 let code = map_capture_error(&error);
@@ -591,6 +691,8 @@ pub fn run(options: BridgeOptions) -> ExitCode {
         source_guard.reader = reader;
     }
 
+    let capture_ports = resolve_capture_ports(options.port, &options.ports);
+    let ports_label = format_ports_list(&capture_ports);
     let waiting_login_at = Instant::now();
     let initial_detail = match source_guard
         .capture
@@ -599,9 +701,9 @@ pub fn run(options: BridgeOptions) -> ExitCode {
     {
         Some(diag) => format!(
             "Listening for UDP port {} login traffic ({diag})",
-            options.port
+            ports_label
         ),
-        None => format!("Listening for UDP port {} login traffic", options.port),
+        None => format!("Listening for UDP port {} login traffic", ports_label),
     };
     publisher.emit("waiting_login", None, initial_detail);
 
@@ -612,6 +714,7 @@ pub fn run(options: BridgeOptions) -> ExitCode {
     let mut in_town_session = false;
     let mut entered_capturing = false;
     let mut first_disc_at: Option<Instant> = None;
+    let mut all_three_loaded_at: Option<Instant> = None;
     let mut last_inventory_change_at: Option<Instant> = None;
     let mut last_published_snapshot: Option<AccountSnapshot> = None;
     let mut dump_finished = false;
@@ -623,20 +726,45 @@ pub fn run(options: BridgeOptions) -> ExitCode {
 
     let finalize_once = |publisher: &mut StatusPublisher,
                          scanner: &Scanner<'_>,
-                         source_guard: &mut LiveSourceGuard|
+                         source_guard: &mut LiveSourceGuard,
+                         settled_by_timeout: bool|
      -> ExitCode {
+        let missed_packets = source_guard
+            .capture
+            .as_ref()
+            .map(Capture::missed_packets)
+            .unwrap_or(0);
         source_guard.stop_and_join();
-        let snapshot = AccountSnapshot::from_inventory(scanner.inventory());
+        let integrity = evaluate_capture_integrity(scanner, missed_packets, settled_by_timeout);
+        publisher.status.integrity = Some(integrity.clone());
+        let account = publisher.status.region.clone().map(|server| SnapshotAccount {
+            uid: None,
+            server: Some(server),
+        });
+        let snapshot = AccountSnapshot::from_inventory_with_account(scanner.inventory(), account);
         if let Err(error) = publisher.write_snapshot(&snapshot) {
             publisher.emit("failed", Some("INTERNAL_ERROR"), error);
             return ExitCode::FAILURE;
         }
-        let detail = format!(
-            "Captured {} drive discs, {} w-engines, {} agents",
-            snapshot.drive_discs.len(),
-            snapshot.w_engines.len(),
-            snapshot.agents.len()
-        );
+        let detail = if integrity.complete {
+            format!(
+                "Captured {} drive discs, {} w-engines, {} agents",
+                snapshot.drive_discs.len(),
+                snapshot.w_engines.len(),
+                snapshot.agents.len()
+            )
+        } else {
+            format!(
+                "Captured {} drive discs, {} w-engines, {} agents (incomplete: timeout={}, missed={}, kcpGaps={}, missing={})",
+                snapshot.drive_discs.len(),
+                snapshot.w_engines.len(),
+                snapshot.agents.len(),
+                integrity.settled_by_timeout,
+                integrity.missed_packets,
+                integrity.kcp_gaps_skipped,
+                integrity.missing_categories.join(",")
+            )
+        };
         publisher.emit("succeeded", None, detail);
         ExitCode::SUCCESS
     };
@@ -815,11 +943,23 @@ pub fn run(options: BridgeOptions) -> ExitCode {
                         last_inventory_change_at = Some(Instant::now());
 
                         if options.mode == BridgeMode::Live && !inv.is_empty() {
-                            let snapshot = AccountSnapshot::from_inventory(inv);
+                            let account =
+                                publisher.status.region.clone().map(|server| SnapshotAccount {
+                                    uid: None,
+                                    server: Some(server),
+                                });
+                            let snapshot = AccountSnapshot::from_inventory_with_account(inv, account);
                             let changed = last_published_snapshot
                                 .as_ref()
                                 .map_or(true, |prev| !prev.data_eq(&snapshot));
                             if changed {
+                                let missed_packets = source_guard
+                                    .capture
+                                    .as_ref()
+                                    .map(Capture::missed_packets)
+                                    .unwrap_or(0);
+                                publisher.status.integrity =
+                                    Some(evaluate_capture_integrity(active, missed_packets, false));
                                 if let Err(error) = publisher.write_snapshot(&snapshot) {
                                     source_guard.stop_and_join();
                                     publisher.emit("failed", Some("INTERNAL_ERROR"), error);
@@ -871,7 +1011,14 @@ pub fn run(options: BridgeOptions) -> ExitCode {
                             last_inventory_change_at = Some(Instant::now());
                         }
                         if options.mode == BridgeMode::Live && !inv.is_empty() {
-                            let snapshot = AccountSnapshot::from_inventory(inv);
+                            let account =
+                                publisher.status.region.clone().map(|server| SnapshotAccount {
+                                    uid: None,
+                                    server: Some(server),
+                                });
+                            let snapshot = AccountSnapshot::from_inventory_with_account(inv, account);
+                            publisher.status.integrity =
+                                Some(evaluate_capture_integrity(&active, 0, false));
                             if let Err(error) = publisher.write_snapshot(&snapshot) {
                                 publisher.emit("failed", Some("INTERNAL_ERROR"), error);
                                 return ExitCode::FAILURE;
@@ -933,16 +1080,24 @@ pub fn run(options: BridgeOptions) -> ExitCode {
 
                 if is_replay {
                     if dump_finished && has_discs {
-                        return finalize_once(&mut publisher, active, &mut source_guard);
+                        return finalize_once(&mut publisher, active, &mut source_guard, false);
                     }
                 } else if all_three_loaded {
-                    return finalize_once(&mut publisher, active, &mut source_guard);
+                    let loaded_since = *all_three_loaded_at.get_or_insert_with(Instant::now);
+                    let quiet_since = last_inventory_change_at.unwrap_or(loaded_since);
+                    // Allow a brief trailing grace window even after all three categories
+                    // load so split responses or trailing login syncs are not cut off.
+                    if quiet_since.elapsed() >= timings.once_complete_grace
+                        || loaded_since.elapsed() >= timings.once_settle_window
+                    {
+                        return finalize_once(&mut publisher, active, &mut source_guard, false);
+                    }
                 } else if let Some(first_disc) = first_disc_at {
                     let quiet_since = last_inventory_change_at.unwrap_or(first_disc);
                     if quiet_since.elapsed() >= timings.once_settle_window
                         || first_disc.elapsed() >= timings.once_settle_window * 2
                     {
-                        return finalize_once(&mut publisher, active, &mut source_guard);
+                        return finalize_once(&mut publisher, active, &mut source_guard, true);
                     }
                 }
             }
@@ -1145,5 +1300,55 @@ mod tests {
         assert_eq!(preset.as_deref(), Some("CN"));
 
         assert!(resolve_bridge_candidates(&data, "Mars").is_err());
+    }
+
+    #[test]
+    fn resolve_capture_ports_deduplicates_and_falls_back_to_default() {
+        assert_eq!(resolve_capture_ports(20501, &[]), vec![20501]);
+        assert_eq!(resolve_capture_ports(0, &[]), vec![zzz_capture::GAME_PORT]);
+        assert_eq!(
+            resolve_capture_ports(20501, &[20501, 20502, 20501, 0]),
+            vec![20501, 20502]
+        );
+        assert_eq!(format_ports_list(&[20501, 20502]), "20501,20502");
+    }
+
+    #[test]
+    fn evaluate_capture_integrity_flags_timeout_missing_categories_and_missed_packets() {
+        let data = GameData::load().unwrap();
+        let seed = data.seed_for_region("Europe").unwrap();
+        let scanner = Scanner::new(XorPad::for_region(seed), &data.datamine, &data.nap);
+
+        let empty_integrity = evaluate_capture_integrity(&scanner, 0, true);
+        assert!(!empty_integrity.complete);
+        assert!(!empty_integrity.all_three_loaded);
+        assert!(empty_integrity.settled_by_timeout);
+        assert_eq!(
+            empty_integrity.missing_categories,
+            vec!["driveDiscs", "wEngines", "agents"]
+        );
+
+        // Replay golden session to verify clean complete capture vs missed packets.
+        let dump_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../testdata/golden/3.4-session.json");
+        let dump = Dump::load(&dump_path).expect("golden 3.4 dump");
+        let mut full_scanner = Scanner::new(XorPad::for_region(seed), &data.datamine, &data.nap);
+        for pkt in &dump.packets {
+            full_scanner.feed(&pkt.data, pkt.direction(), pkt.timestamp);
+        }
+
+        let clean = evaluate_capture_integrity(&full_scanner, 0, false);
+        assert!(clean.complete);
+        assert!(clean.all_three_loaded);
+        assert!(!clean.settled_by_timeout);
+        assert!(clean.missing_categories.is_empty());
+
+        let with_missed = evaluate_capture_integrity(&full_scanner, 3, false);
+        assert!(!with_missed.complete);
+        assert_eq!(with_missed.missed_packets, 3);
+
+        let with_timeout = evaluate_capture_integrity(&full_scanner, 0, true);
+        assert!(!with_timeout.complete);
+        assert!(with_timeout.settled_by_timeout);
     }
 }

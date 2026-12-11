@@ -76,8 +76,8 @@ pub fn backend_name() -> &'static str {
 use std::fmt;
 
 pub use dump::{Dump, DumpPacket};
-pub use link::parse_frame;
-pub use packet::{parse_udp, UdpView};
+pub use link::{parse_frame, strip_link_layer};
+pub use packet::{parse_udp, Ipv4Reassembler, UdpView};
 pub use zzz_wire::kcp::Direction;
 
 /// The port Zenless Zone Zero's KCP session uses.

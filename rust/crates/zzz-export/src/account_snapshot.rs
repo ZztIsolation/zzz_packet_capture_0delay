@@ -31,10 +31,32 @@ pub struct AccountSnapshot {
     pub version: u8,
     pub exported_at: String,
     pub source: SnapshotSource,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account: Option<SnapshotAccount>,
     pub skill_level_mode: &'static str,
     pub drive_discs: Vec<SnapshotDriveDisc>,
     pub w_engines: Vec<SnapshotWEngine>,
     pub agents: Vec<SnapshotAgent>,
+}
+
+/// Optional account identity metadata (`docs/import-format.md` `account`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SnapshotAccount {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uid: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
+}
+
+impl SnapshotAccount {
+    pub fn is_empty(&self) -> bool {
+        self.uid.as_deref().map_or(true, |s| s.trim().is_empty())
+            && self
+                .server
+                .as_deref()
+                .map_or(true, |s| s.trim().is_empty())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -139,11 +161,28 @@ impl SnapshotEquipped {
 impl AccountSnapshot {
     /// Builds a snapshot stamped with the current UTC time.
     pub fn from_inventory(inventory: &Inventory) -> Self {
-        Self::from_inventory_at(inventory, utc_now_iso8601())
+        Self::from_inventory_at_with_account(inventory, utc_now_iso8601(), None)
+    }
+
+    /// Builds a snapshot stamped with the current UTC time and optional account metadata.
+    pub fn from_inventory_with_account(
+        inventory: &Inventory,
+        account: Option<SnapshotAccount>,
+    ) -> Self {
+        Self::from_inventory_at_with_account(inventory, utc_now_iso8601(), account)
     }
 
     /// Builds a snapshot with an explicit RFC3339 / ISO-8601 UTC timestamp.
     pub fn from_inventory_at(inventory: &Inventory, exported_at: impl Into<String>) -> Self {
+        Self::from_inventory_at_with_account(inventory, exported_at, None)
+    }
+
+    /// Builds a snapshot with an explicit RFC3339 / ISO-8601 UTC timestamp and optional account metadata.
+    pub fn from_inventory_at_with_account(
+        inventory: &Inventory,
+        exported_at: impl Into<String>,
+        account: Option<SnapshotAccount>,
+    ) -> Self {
         let mut drive_discs = Vec::with_capacity(inventory.discs.len());
         let mut disc_by_uid: HashMap<u32, (String, u32)> = HashMap::new();
         let mut seen_disc_ids: HashSet<String> = HashSet::new();
@@ -203,6 +242,19 @@ impl AccountSnapshot {
             ));
         }
 
+        let account = account.and_then(|raw| {
+            let uid = raw
+                .uid
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty());
+            let server = raw
+                .server
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty());
+            let cleaned = SnapshotAccount { uid, server };
+            (!cleaned.is_empty()).then_some(cleaned)
+        });
+
         Self {
             format: ACCOUNT_SNAPSHOT_FORMAT,
             version: ACCOUNT_SNAPSHOT_VERSION,
@@ -212,6 +264,7 @@ impl AccountSnapshot {
                 version: env!("CARGO_PKG_VERSION"),
                 kind: ACCOUNT_SNAPSHOT_SOURCE_KIND,
             },
+            account,
             skill_level_mode: ACCOUNT_SNAPSHOT_SKILL_LEVEL_MODE,
             drive_discs,
             w_engines,
@@ -689,5 +742,20 @@ mod tests {
         assert_eq!(a1["agentId"], 1091);
         assert_eq!(a1["promotion"], 0);
         assert!(a1.get("equipped").is_none());
+        assert!(value.get("account").is_none());
+
+        // Account metadata serializes non-empty fields only.
+        let with_account = AccountSnapshot::from_inventory_at_with_account(
+            &inventory,
+            "2026-12-09T12:00:00.000Z",
+            Some(SnapshotAccount {
+                uid: Some("1302309616".to_string()),
+                server: Some("CN".to_string()),
+            }),
+        );
+        let account_json: serde_json::Value =
+            serde_json::from_str(&with_account.to_json().unwrap()).expect("valid JSON");
+        assert_eq!(account_json["account"]["uid"], "1302309616");
+        assert_eq!(account_json["account"]["server"], "CN");
     }
 }

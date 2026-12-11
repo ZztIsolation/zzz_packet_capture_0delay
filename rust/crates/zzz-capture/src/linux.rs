@@ -69,6 +69,11 @@ impl Capture {
         Self::open_on(&device, port)
     }
 
+    pub fn open_ports(ports: &[u16]) -> Result<Self, CaptureError> {
+        let port = ports.iter().copied().find(|&p| p != 0).unwrap_or(crate::GAME_PORT);
+        Self::open(port)
+    }
+
     /// Open `device` for `port`.
     pub fn open_on(device: &str, port: u16) -> Result<Self, CaptureError> {
         Self::open_on_filtered(device, &Self::port_filter(port), port)
@@ -190,6 +195,10 @@ impl Capture {
     /// so there is nothing to disagree with the port. Kept so the CLI can
     /// print the same summary on both platforms.
     pub fn direction_conflicts(&self) -> u64 {
+        0
+    }
+
+    pub fn missed_packets(&self) -> u64 {
         0
     }
 
