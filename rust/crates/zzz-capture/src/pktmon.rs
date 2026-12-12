@@ -2073,6 +2073,7 @@ impl Capture {
         let dropped = c.dropped_events.load(Ordering::Relaxed);
         let missed = c.missed_packets.load(Ordering::Relaxed);
         let warnings = c.stream_warnings.load(Ordering::Relaxed);
+        let dir_conflicts = c.direction_conflicts.load(Ordering::Relaxed);
         let stream_err = c.stream_error_code.load(Ordering::Acquire);
         let fatal = c.stream_fatal.load(Ordering::Acquire);
 
@@ -2088,6 +2089,9 @@ impl Capture {
         }
         if missed > 0 {
             parts.push(format!("missed={missed}"));
+        }
+        if dir_conflicts > 0 {
+            parts.push(format!("dirConflicts={dir_conflicts}"));
         }
         if warnings > 0 {
             parts.push(format!("warnings={warnings}"));

@@ -480,6 +480,11 @@ fn bridge_once_mode_attributes_timeout_by_traffic_kind() {
     assert_eq!(town_status["phase"], "timed_out");
     assert_eq!(town_status["errorCode"], "IN_TOWN_TIMEOUT");
     assert_eq!(town_status["immediateTraffic"], true);
+    let town_detail = town_status["detail"].as_str().unwrap_or("");
+    assert!(
+        town_detail.contains("in=1 out=0") && town_detail.contains("mid=1"),
+        "expected packet breakdown in IN_TOWN_TIMEOUT detail, got: {town_detail}"
+    );
 
     // 3. Fresh login session (sn=0) that never decoded discs -> UNSUPPORTED_VERSION.
     let scratch_fresh = Scratch::new("timeout-unsupported");
@@ -520,6 +525,49 @@ fn bridge_once_mode_attributes_timeout_by_traffic_kind() {
     let fresh_status = read_json(&scratch_fresh.0.join("status.json"));
     assert_eq!(fresh_status["phase"], "timed_out");
     assert_eq!(fresh_status["errorCode"], "UNSUPPORTED_VERSION");
+    let fresh_detail = fresh_status["detail"].as_str().unwrap_or("");
+    assert!(
+        fresh_detail.contains("in=2 out=0")
+            && fresh_detail.contains("fresh=2")
+            && fresh_detail.contains("region=Europe")
+            && fresh_detail.contains("srvKey=0 sesKey=0"),
+        "expected decoder diagnostics in UNSUPPORTED_VERSION detail, got: {fresh_detail}"
+    );
+
+    // 4. Fresh login session in `auto` mode that never matched a seed before timeout
+    //    -> UNSUPPORTED_VERSION with pending probe summary.
+    let scratch_auto = Scratch::new("timeout-unsupported-auto");
+    scratch_auto.touch_lease();
+    let auto_output = Command::new(env!("CARGO_BIN_EXE_zzzcli"))
+        .args([
+            "bridge",
+            "--task-dir",
+            scratch_auto.0.to_str().unwrap(),
+            "--task-id",
+            "66666666-7777-4888-8999-dddddddddddd",
+            "--region",
+            "auto",
+            "--mode",
+            "once",
+            "--in",
+            fresh_dump.to_str().unwrap(),
+        ])
+        .env("ZZZ_BRIDGE_LOGIN_TIMEOUT_MS", "200")
+        .env("ZZZ_BRIDGE_REPLAY_PACKET_DELAY_MS", "150")
+        .output()
+        .expect("run auto unsupported timeout");
+
+    assert!(!auto_output.status.success());
+    let auto_status = read_json(&scratch_auto.0.join("status.json"));
+    assert_eq!(auto_status["phase"], "timed_out");
+    assert_eq!(auto_status["errorCode"], "UNSUPPORTED_VERSION");
+    let auto_detail = auto_status["detail"].as_str().unwrap_or("");
+    assert!(
+        auto_detail.contains("region=none pending=1")
+            && auto_detail.contains("probe=")
+            && auto_detail.contains("srvKey=0 sesKey=0"),
+        "expected auto probe diagnostics in UNSUPPORTED_VERSION detail, got: {auto_detail}"
+    );
 }
 
 #[test]

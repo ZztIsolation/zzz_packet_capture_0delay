@@ -568,6 +568,168 @@ fn detect_region_seed(
     best.map(|(label, seed, _, _)| (label, seed))
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct PacketDiagnostics {
+    incoming: u64,
+    outgoing: u64,
+    handshake: u64,
+    fresh: u64,
+    mid: u64,
+    disconnect: u64,
+    other: u64,
+    max_payload_bytes: usize,
+    detect_attempts: u64,
+}
+
+impl PacketDiagnostics {
+    fn record(&mut self, packet: &Packet, kind: KcpPacketKind) {
+        if packet.direction.is_outgoing() {
+            self.outgoing += 1;
+        } else {
+            self.incoming += 1;
+        }
+        self.max_payload_bytes = self.max_payload_bytes.max(packet.data.len());
+        match kind {
+            KcpPacketKind::Handshake { .. } => self.handshake += 1,
+            KcpPacketKind::FreshSegment { .. } => self.fresh += 1,
+            KcpPacketKind::MidSessionSegment { .. } => self.mid += 1,
+            KcpPacketKind::Disconnect => self.disconnect += 1,
+            KcpPacketKind::Other => self.other += 1,
+        }
+    }
+
+    fn summary(&self) -> String {
+        format!(
+            "in={} out={} hs={} fresh={} mid={} disc={} other={} maxB={}",
+            self.incoming,
+            self.outgoing,
+            self.handshake,
+            self.fresh,
+            self.mid,
+            self.disconnect,
+            self.other,
+            self.max_payload_bytes,
+        )
+    }
+}
+
+struct PendingProbe<'a> {
+    label: &'a str,
+    messages: u64,
+    decoded: u64,
+    proto_failures: u64,
+    server_key: bool,
+    session_key: bool,
+    kcp_gaps: u64,
+    backlog_overflows: u64,
+}
+
+impl PendingProbe<'_> {
+    fn rank(&self) -> (bool, bool, u64, u64) {
+        (
+            self.session_key,
+            self.server_key,
+            self.decoded,
+            self.messages,
+        )
+    }
+}
+
+fn probe_pending_summary(
+    pending: &Dump,
+    data: &GameData,
+    candidates: &[(String, u64)],
+) -> Option<String> {
+    if pending.is_empty() || candidates.is_empty() {
+        return None;
+    }
+    let mut best: Option<PendingProbe<'_>> = None;
+    for (label, seed) in candidates {
+        let mut scanner = Scanner::new(XorPad::for_region(*seed), &data.datamine, &data.nap);
+        for packet in &pending.packets {
+            scanner.feed(&packet.data, packet.direction(), packet.timestamp);
+        }
+        let stats = scanner.stats();
+        let kcp = scanner.kcp_stats();
+        let candidate = PendingProbe {
+            label: label.as_str(),
+            messages: stats.messages,
+            decoded: stats.decoded,
+            proto_failures: stats.proto_failures,
+            server_key: scanner.session().server_rand_key.is_some(),
+            session_key: scanner.handshake_complete(),
+            kcp_gaps: kcp.gaps_skipped,
+            backlog_overflows: kcp.backlog_overflows,
+        };
+        if best
+            .as_ref()
+            .map_or(true, |prev| candidate.rank() > prev.rank())
+        {
+            best = Some(candidate);
+        }
+    }
+    best.map(|probe| {
+        format!(
+            "probe={}(msgs={} dec={} fail={} srvKey={} sesKey={} gaps={} ovf={})",
+            probe.label,
+            probe.messages,
+            probe.decoded,
+            probe.proto_failures,
+            u8::from(probe.server_key),
+            u8::from(probe.session_key),
+            probe.kcp_gaps,
+            probe.backlog_overflows,
+        )
+    })
+}
+
+fn format_failure_diagnostics(
+    packet_diag: &PacketDiagnostics,
+    scanner: Option<&Scanner<'_>>,
+    region: Option<&str>,
+    pending: &Dump,
+    data: &GameData,
+    candidates: &[(String, u64)],
+    capture_diag: Option<&str>,
+) -> String {
+    let mut sections = Vec::with_capacity(3);
+    sections.push(packet_diag.summary());
+    if let Some(active) = scanner {
+        let stats = active.stats();
+        let kcp = active.kcp_stats();
+        let inv = active.inventory();
+        sections.push(format!(
+            "region={} msgs={} dec={} fail={} srvKey={} sesKey={} gaps={} ovf={} inv={}/{}/{}",
+            region.unwrap_or("unknown"),
+            stats.messages,
+            stats.decoded,
+            stats.proto_failures,
+            u8::from(active.session().server_rand_key.is_some()),
+            u8::from(active.handshake_complete()),
+            kcp.gaps_skipped,
+            kcp.backlog_overflows,
+            inv.discs.len(),
+            inv.engines.len(),
+            inv.agents.len(),
+        ));
+    } else {
+        let mut undecoded = format!(
+            "region=none pending={} tries={}",
+            pending.len(),
+            packet_diag.detect_attempts,
+        );
+        if let Some(probe) = probe_pending_summary(pending, data, candidates) {
+            undecoded.push(' ');
+            undecoded.push_str(&probe);
+        }
+        sections.push(undecoded);
+    }
+    if let Some(diag) = capture_diag {
+        sections.push(diag.to_string());
+    }
+    sections.join("; ")
+}
+
 fn should_attempt_detection(pending_len: usize) -> bool {
     DETECT_CHECKPOINTS.contains(&pending_len)
         || (pending_len > 600 && pending_len % DETECT_RETRY_STEP == 0)
@@ -779,6 +941,7 @@ pub fn run(options: BridgeOptions) -> ExitCode {
     let mut last_lease_check = Instant::now();
     let mut last_progress_emit = Instant::now();
     let mut last_emitted_packet_count = 0u64;
+    let mut packet_diag = PacketDiagnostics::default();
 
     let recv_step = timings.poll_interval.min(Duration::from_millis(50));
 
@@ -878,6 +1041,7 @@ pub fn run(options: BridgeOptions) -> ExitCode {
 
                 let mut skip_decode = false;
                 let packet_kind = classify_kcp_packet(&packet.data);
+                packet_diag.record(&packet, packet_kind);
                 if scanner.is_none() {
                     match packet_kind {
                         KcpPacketKind::Handshake { conv_le, conv_be } => {
@@ -1028,6 +1192,7 @@ pub fn run(options: BridgeOptions) -> ExitCode {
                     } else {
                         pending.push(&packet);
                         if should_attempt_detection(pending.len()) {
+                            packet_diag.detect_attempts += 1;
                             if let Some((label, seed)) =
                                 detect_region_seed(&pending, &data, &candidates)
                             {
@@ -1045,12 +1210,25 @@ pub fn run(options: BridgeOptions) -> ExitCode {
                                 inventory_updated = !active.inventory().is_empty();
                                 scanner = Some(active);
                             } else if pending.len() >= DETECT_LIMIT {
+                                let capture_diag = source_guard
+                                    .capture
+                                    .as_ref()
+                                    .and_then(Capture::diagnostics_summary);
                                 source_guard.stop_and_join();
+                                let diag = format_failure_diagnostics(
+                                    &packet_diag,
+                                    None,
+                                    publisher.status.region.as_deref(),
+                                    &pending,
+                                    &data,
+                                    &candidates,
+                                    capture_diag.as_deref(),
+                                );
                                 publisher.emit(
                                     "failed",
                                     Some("SEED_NOT_FOUND"),
                                     format!(
-                                        "No region seed decrypted the first {} packets",
+                                        "No region seed decrypted the first {} packets ({diag})",
                                         pending.len()
                                     ),
                                 );
@@ -1210,11 +1388,20 @@ pub fn run(options: BridgeOptions) -> ExitCode {
                         }
                         scanner = Some(active);
                     } else {
+                        let diag = format_failure_diagnostics(
+                            &packet_diag,
+                            None,
+                            publisher.status.region.as_deref(),
+                            &pending,
+                            &data,
+                            &candidates,
+                            None,
+                        );
                         publisher.emit(
                             "failed",
                             Some("SEED_NOT_FOUND"),
                             format!(
-                                "No region seed decrypted the {} packets in dump",
+                                "No region seed decrypted the {} packets in dump ({diag})",
                                 pending.len()
                             ),
                         );
@@ -1327,19 +1514,37 @@ pub fn run(options: BridgeOptions) -> ExitCode {
                     };
                     ("CAPTURE_TIMEOUT", detail)
                 } else if !saw_fresh_session && in_town_session {
+                    let diag = format_failure_diagnostics(
+                        &packet_diag,
+                        scanner.as_ref(),
+                        publisher.status.region.as_deref(),
+                        &pending,
+                        &data,
+                        &candidates,
+                        capture_diag.as_deref(),
+                    );
                     (
                         "IN_TOWN_TIMEOUT",
                         format!(
-                            "Timed out after {}s while player remained in existing in-game session ({} packets)",
+                            "Timed out after {}s while player remained in existing in-game session ({} packets; {diag})",
                             timings.login_timeout.as_secs(),
                             publisher.status.packet_count
                         ),
                     )
                 } else {
+                    let diag = format_failure_diagnostics(
+                        &packet_diag,
+                        scanner.as_ref(),
+                        publisher.status.region.as_deref(),
+                        &pending,
+                        &data,
+                        &candidates,
+                        capture_diag.as_deref(),
+                    );
                     (
                         "UNSUPPORTED_VERSION",
                         format!(
-                            "Timed out after {}s without receiving drive disc inventory ({} packets)",
+                            "Timed out after {}s without receiving drive disc inventory ({} packets; {diag})",
                             timings.login_timeout.as_secs(),
                             publisher.status.packet_count
                         ),
